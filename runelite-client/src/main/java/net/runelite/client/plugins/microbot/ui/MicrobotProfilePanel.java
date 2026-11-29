@@ -15,11 +15,13 @@ import net.runelite.client.events.ProfileChanged;
 import net.runelite.client.events.RuneScapeProfileChanged;
 import net.runelite.client.events.SessionClose;
 import net.runelite.client.events.SessionOpen;
+import net.runelite.client.plugins.microbot.util.bank.Rs2Bank;
 import net.runelite.client.plugins.microbot.util.security.Encryption;
 import net.runelite.client.plugins.microbot.util.security.JagexCredentials;
 import net.runelite.client.plugins.microbot.util.security.LoginManager;
 import net.runelite.client.plugins.microbot.util.security.MembershipRecorder;
 import net.runelite.client.plugins.screenmarkers.ScreenMarkerPlugin;
+import net.runelite.client.ui.ClientTheme;
 import net.runelite.client.ui.ColorScheme;
 import net.runelite.client.ui.components.DragAndDropReorderPane;
 import net.runelite.client.ui.components.MouseDragEventForwarder;
@@ -52,17 +54,18 @@ import java.util.concurrent.ScheduledExecutorService;
 @Slf4j
 public class MicrobotProfilePanel extends MicrobotPluginPanel {
     final int MAX_PROFILES = 100;
-    private static final Color CARD_BACKGROUND = new Color(40, 40, 40);
-    private static final Color CARD_HOVER = new Color(50, 50, 50);
-    private static final Color ACCENT_COLOR = new Color(255, 140, 0);
-    private static final Color TEXT_COLOR = new Color(220, 220, 220);
-    private static final Color MUTED_TEXT_COLOR = new Color(160, 160, 160);
-    private static final Color CARD_BORDER_COLOR = new Color(60, 60, 60);
-    private static final Color FIELD_BACKGROUND = new Color(55, 55, 55);
-    private static final Color FIELD_HOVER_BACKGROUND = new Color(70, 70, 70);
-    private static final Color LOAD_TEXT_COLOR = new Color(30, 30, 30);
+    private static final Color CARD_BACKGROUND = ClientTheme.classicOr(new Color(40, 40, 40), ColorScheme.DARKER_GRAY_COLOR);
+    private static final Color CARD_HOVER = ClientTheme.classicOr(new Color(50, 50, 50), ColorScheme.DARKER_GRAY_HOVER_COLOR);
+    private static final Color ACCENT_COLOR = ClientTheme.classicOr(new Color(255, 140, 0), ColorScheme.BRAND_ORANGE);
+    private static final Color TEXT_COLOR = ClientTheme.classicOr(new Color(220, 220, 220), ColorScheme.TEXT_COLOR);
+    private static final Color MUTED_TEXT_COLOR = ClientTheme.classicOr(new Color(160, 160, 160), ColorScheme.LIGHT_GRAY_COLOR);
+    private static final Color CARD_BORDER_COLOR = ClientTheme.classicOr(new Color(60, 60, 60), ColorScheme.MEDIUM_GRAY_COLOR);
+    private static final Color FIELD_BACKGROUND = ClientTheme.classicOr(new Color(55, 55, 55), ColorScheme.MEDIUM_GRAY_COLOR);
+    private static final Color FIELD_HOVER_BACKGROUND = ClientTheme.classicOr(new Color(70, 70, 70), ColorScheme.MEDIUM_GRAY_COLOR.brighter());
+    private static final Color LOAD_TEXT_COLOR = ClientTheme.classicOr(new Color(30, 30, 30), ColorScheme.DARK_GRAY_COLOR);
     private static final Border VIEW_FIELD_BORDER = new EmptyBorder(3, 0, 3, 0);
-    private static final Border EDIT_FIELD_BORDER = new CompoundBorder(new LineBorder(new Color(90, 90, 90), 1), new EmptyBorder(2, 6, 2, 6));
+    private static final Border EDIT_FIELD_BORDER = new CompoundBorder(new LineBorder(ClientTheme.classicOr(new Color(90, 90, 90), ColorScheme.MEDIUM_GRAY_COLOR), 1), new EmptyBorder(2, 6, 2, 6));
+    private static final Border BAD_FIELD_BORDER = new CompoundBorder(new LineBorder(ColorScheme.PROGRESS_ERROR_COLOR, 1), new EmptyBorder(2, 6, 2, 6));
 
     private static final ImageIcon ADD_ICON = new ImageIcon(ImageUtil.loadImageResource(ScreenMarkerPlugin.class, "add_icon.png"));
     private static final ImageIcon DELETE_ICON = new ImageIcon(ImageUtil.loadImageResource(MicrobotProfilePanel.class, "mdi_delete.png"));
@@ -190,7 +193,7 @@ public class MicrobotProfilePanel extends MicrobotPluginPanel {
 
         JLabel subtitleLabel = new JLabel("Manage your microbot profiles");
         subtitleLabel.setFont(new Font("Roboto", Font.PLAIN, 11));
-        subtitleLabel.setForeground(new Color(160, 160, 160));
+        subtitleLabel.setForeground(MUTED_TEXT_COLOR);
         subtitleLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
 
         headerPanel.add(titleLabel);
@@ -199,7 +202,7 @@ public class MicrobotProfilePanel extends MicrobotPluginPanel {
         headerPanel.add(Box.createVerticalStrut(10));
 
         JSeparator separator = new JSeparator();
-        separator.setForeground(new Color(60, 60, 60));
+        separator.setForeground(CARD_BORDER_COLOR);
         separator.setAlignmentX(Component.LEFT_ALIGNMENT);
         headerPanel.add(separator);
 
@@ -213,7 +216,7 @@ public class MicrobotProfilePanel extends MicrobotPluginPanel {
         button.setFocusPainted(false);
         button.setFont(new Font("Roboto", Font.PLAIN, 12));
         button.setBorder(new CompoundBorder(
-                new LineBorder(new Color(80, 80, 80), 1),
+                new LineBorder(ClientTheme.classicOr(new Color(80, 80, 80), ColorScheme.MEDIUM_GRAY_COLOR), 1),
                 new EmptyBorder(8, 16, 8, 16)
         ));
         button.setCursor(new java.awt.Cursor(java.awt.Cursor.HAND_CURSOR));
@@ -520,6 +523,8 @@ public class MicrobotProfilePanel extends MicrobotPluginPanel {
         private final JLabel activeTag;
         private final JPasswordField password;
         private final JPasswordField bankPin;
+        private final JCheckBox removeBankPin;
+        private final JLabel bankPinError;
         private final JTextField discordWebhookUrl;
         private final JButton load;
         private final JButton delete;
@@ -627,7 +632,22 @@ public class MicrobotProfilePanel extends MicrobotPluginPanel {
                 detailsPanel.add(createLabeledField("Password", password), gbc);
             }
             gbc.gridy++;
-            detailsPanel.add(createLabeledField("Bank PIN", bankPin), gbc);
+            removeBankPin = new JCheckBox("Remove");
+            removeBankPin.setOpaque(false);
+            removeBankPin.setFont(new Font("Roboto", Font.PLAIN, 11));
+            removeBankPin.setForeground(TEXT_COLOR);
+            removeBankPin.setToolTipText("Delete the saved bank PIN when you save. Microbot will then ask you to enter the PIN by hand at the bank.");
+            removeBankPin.setVisible(false);
+            removeBankPin.addActionListener(ev -> bankPin.setEnabled(!removeBankPin.isSelected()));
+            JPanel bankPinRow = createLabeledField("Bank PIN", bankPin);
+            bankPinRow.add(removeBankPin, BorderLayout.EAST);
+            detailsPanel.add(bankPinRow, gbc);
+            gbc.gridy++;
+            bankPinError = new JLabel("<html><body style='width:150px'>" + BANK_PIN_ERROR + "</body></html>"); // a set width so it wraps in the sidebar
+            bankPinError.setFont(new Font("Roboto", Font.PLAIN, 11));
+            bankPinError.setForeground(ColorScheme.PROGRESS_ERROR_COLOR);
+            bankPinError.setVisible(false);
+            detailsPanel.add(bankPinError, gbc);
             gbc.gridy++;
             detailsPanel.add(createLabeledField("Webhook", discordWebhookUrl), gbc);
             showValues();
@@ -769,8 +789,14 @@ public class MicrobotProfilePanel extends MicrobotPluginPanel {
             delete.setToolTipText("Delete profile");
             SwingUtil.removeButtonDecorations(delete);
             delete.addActionListener(ev -> {
+                String message = profile.isSync() && sessionManager.getAccountSession() == null
+                        ? "'" + profile.getName() + "' is cloud-synced, and you are not logged in to your RuneLite account.\n"
+                        + "This only deletes it from this computer. It will come back the next time you log in.\n"
+                        + "To delete it everywhere, log in first and then delete it.\n\n"
+                        + "Delete it from this computer anyway?"
+                        : "Are you sure you want to delete this profile?";
                 int confirm = JOptionPane.showConfirmDialog(MicrobotProfilePanel.ProfileCard.this,
-                        "Are you sure you want to delete this profile?",
+                        message,
                         "Warning", JOptionPane.OK_CANCEL_OPTION);
                 if (confirm == 0) {
                     deleteProfile(profile);
@@ -967,12 +993,15 @@ public class MicrobotProfilePanel extends MicrobotPluginPanel {
         }
 
         void setExpanded(boolean expanded) {
+            if (editing) {
+                stopEditing(true);
+                if (editing && !expanded) {
+                    return; // the bank PIN is not valid: stay open so its error and the unsaved edits stay in sight
+                }
+            }
             this.expanded = expanded;
             detailsPanel.setVisible(expanded);
             buttonPanel.setVisible(expanded);
-            if (editing) {
-                stopEditing(true);
-            }
             revalidate();
         }
 
@@ -990,6 +1019,8 @@ public class MicrobotProfilePanel extends MicrobotPluginPanel {
             password.setEchoChar(ECHO_CHAR);
             bankPin.setText("");
             bankPin.setEchoChar(ECHO_CHAR);
+            removeBankPin.setSelected(false);
+            removeBankPin.setVisible(!Strings.nullToEmpty(profile.getBankPin()).isBlank());
             discordWebhookUrl.setText(Strings.nullToEmpty(profile.getDiscordWebhookUrl()));
             name.requestFocusInWindow();
             name.selectAll();
@@ -999,7 +1030,19 @@ public class MicrobotProfilePanel extends MicrobotPluginPanel {
             if (!editing) {
                 return;
             }
+            if (save && !removeBankPin.isSelected() && !canSaveBankPin(enteredBankPin())) {
+                edit.setSelected(true);
+                bankPin.setBorder(BAD_FIELD_BORDER);
+                bankPin.setToolTipText("Bank PIN must be exactly 4 digits (0-9). Leave it empty to keep the saved PIN.");
+                bankPinError.setVisible(true);
+                bankPin.requestFocusInWindow();
+                revalidate();
+                return;
+            }
             editing = false;
+            bankPinError.setVisible(false);
+            removeBankPin.setVisible(false);
+            bankPin.setToolTipText(null);
             edit.setSelected(false);
             for (JTextField field : editableFields()) {
                 field.setEditable(false);
@@ -1017,6 +1060,10 @@ public class MicrobotProfilePanel extends MicrobotPluginPanel {
             }
         }
 
+        private String enteredBankPin() {
+            return new String(bankPin.getPassword()).trim();
+        }
+
         private JTextField[] editableFields() {
             return new JTextField[]{name, password, bankPin, discordWebhookUrl};
         }
@@ -1027,8 +1074,10 @@ public class MicrobotProfilePanel extends MicrobotPluginPanel {
                 if (!newPassword.isEmpty()) {
                     configManager.setPassword(profile, Encryption.encrypt(newPassword));
                 }
-                String newBankPin = new String(bankPin.getPassword()).trim();
-                if (!newBankPin.isEmpty()) {
+                String newBankPin = enteredBankPin();
+                if (removeBankPin.isSelected()) {
+                    configManager.setBankPin(profile, null);
+                } else if (!newBankPin.isEmpty()) {
                     configManager.setBankPin(profile, Encryption.encrypt(newBankPin));
                 }
             } catch (Exception e) {
@@ -1042,6 +1091,12 @@ public class MicrobotProfilePanel extends MicrobotPluginPanel {
             // Renaming reloads the cards, which also shows the saved values
             renameProfile(profile.getId(), newName.isEmpty() ? profile.getName() : newName);
         }
+    }
+
+    static final String BANK_PIN_ERROR = "Bank PIN must be exactly 4 digits (0-9). Nothing was saved.";
+
+    static boolean canSaveBankPin(String entered) {
+        return entered.isEmpty() || Rs2Bank.isValidBankPin(entered);
     }
 
     static boolean isReadableFile(File file) {
