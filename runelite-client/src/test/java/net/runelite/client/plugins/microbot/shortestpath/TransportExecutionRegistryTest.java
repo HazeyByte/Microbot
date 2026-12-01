@@ -58,6 +58,36 @@ public class TransportExecutionRegistryTest
 	}
 
 	@Test
+	public void brineRatCavernDigUsesTheSpadeExecutorOnlyAtTheMudPatch()
+	{
+		WorldPoint origin = new WorldPoint(2748, 3732, 0);
+		WorldPoint destination = new WorldPoint(2696, 10120, 0);
+		Transport valid = new Transport(
+			origin, destination, "Brine Rat Cavern", TransportType.TRANSPORT, true,
+			"Dig", "Mud", 0, 3);
+		valid.setItemIdRequirements(Set.of(Set.of(ItemID.SPADE)));
+
+		assertEquals(TransportExecutionRegistry.Executor.BARROWS_DIG,
+			TransportExecutionRegistry.executorFor(valid).orElse(null));
+
+		Transport wrongOrigin = new Transport(
+			new WorldPoint(2749, 3732, 0), destination, "Brine Rat Cavern", TransportType.TRANSPORT, true,
+			"Dig", "Mud", 0, 3);
+		wrongOrigin.setItemIdRequirements(Set.of(Set.of(ItemID.SPADE)));
+		Transport barrowName = new Transport(
+			origin, destination, "Brine Rat Cavern", TransportType.TRANSPORT, true,
+			"Dig", "Barrow", 0, 3);
+		barrowName.setItemIdRequirements(Set.of(Set.of(ItemID.SPADE)));
+		Transport missingSpade = new Transport(
+			origin, destination, "Brine Rat Cavern", TransportType.TRANSPORT, true,
+			"Dig", "Mud", 0, 3);
+
+		assertFalse(TransportExecutionRegistry.canExecute(wrongOrigin));
+		assertFalse(TransportExecutionRegistry.canExecute(barrowName));
+		assertFalse(TransportExecutionRegistry.canExecute(missingSpade));
+	}
+
+	@Test
 	public void spellExecutorMatchesTheActualMagicActionCatalog()
 	{
 		assertTrue(TransportExecutionRegistry.canExecute(spell("Lumbridge Home Teleport")));
@@ -142,11 +172,35 @@ public class TransportExecutionRegistryTest
 	}
 
 	@Test
+	public void wildernessObeliskFailsClosedBecauseItsLandingIsRandom()
+	{
+		Transport levelThirteenToLevelFortyFour = new Transport(
+			new WorldPoint(3156, 3619, 0), new WorldPoint(2980, 3866, 0),
+			"5: Level 44 Wilderness", TransportType.WILDERNESS_OBELISK, true,
+			"Activate", "Obelisk", 14829, 8);
+
+		assertFalse(TransportExecutionRegistry.canExecute(levelThirteenToLevelFortyFour));
+	}
+
+	@Test
+	public void resourceCatalogNeverOffersAWildernessObeliskEdge()
+	{
+		List<Transport> obelisks = Transport.loadAllFromResources().values().stream()
+			.flatMap(Set::stream)
+			.filter(transport -> transport.getType() == TransportType.WILDERNESS_OBELISK)
+			.collect(Collectors.toList());
+
+		assertFalse(obelisks.isEmpty());
+		assertTrue(obelisks.stream().noneMatch(TransportExecutionRegistry::canExecute));
+	}
+
+	@Test
 	public void resourceCatalogHasOnlyExplicitTerminalExecutionDebt()
 	{
 		Map<WorldPoint, Set<Transport>> catalog = Transport.loadAllFromResources();
 		List<Transport> unsupported = catalog.values().stream()
 			.flatMap(Set::stream)
+			.filter(transport -> transport.getType() != TransportType.WILDERNESS_OBELISK)
 			.filter(transport -> !TransportExecutionRegistry.canExecute(transport))
 			.collect(Collectors.toList());
 

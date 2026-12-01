@@ -4,8 +4,10 @@ import net.runelite.api.*;
 import net.runelite.api.coords.LocalPoint;
 import net.runelite.api.coords.WorldPoint;
 import net.runelite.api.events.ChatMessage;
+import net.runelite.api.gameval.NpcID;
 import net.runelite.api.widgets.ComponentID;
 import net.runelite.api.widgets.Widget;
+import net.runelite.client.game.ItemStats;
 import net.runelite.client.plugins.microbot.Microbot;
 import net.runelite.client.plugins.microbot.Script;
 import net.runelite.client.plugins.microbot.agentserver.handler.ScriptHeartbeatRegistry;
@@ -17,6 +19,8 @@ import net.runelite.client.plugins.microbot.questhelper.managers.QuestContainerM
 import net.runelite.client.plugins.microbot.questhelper.questhelpers.QuestHelper;
 import net.runelite.client.plugins.microbot.questhelper.requirements.Requirement;
 import net.runelite.client.plugins.microbot.questhelper.requirements.item.ItemRequirement;
+import net.runelite.client.plugins.microbot.questhelper.requirements.item.ItemRequirements;
+import net.runelite.client.plugins.microbot.questhelper.requirements.util.LogicType;
 import net.runelite.client.plugins.microbot.questhelper.steps.*;
 import net.runelite.client.plugins.microbot.questhelper.steps.widget.WidgetHighlight;
 import net.runelite.client.plugins.microbot.util.bank.Rs2Bank;
@@ -28,6 +32,7 @@ import net.runelite.client.plugins.microbot.util.equipment.Rs2Equipment;
 import net.runelite.client.plugins.microbot.util.grandexchange.Rs2GrandExchange;
 import net.runelite.client.plugins.microbot.util.grandexchange.models.WikiPrice;
 import net.runelite.client.plugins.microbot.util.inventory.Rs2Inventory;
+import net.runelite.client.plugins.microbot.util.inventory.Rs2ItemModel;
 import net.runelite.client.plugins.microbot.util.keyboard.Rs2Keyboard;
 import net.runelite.client.plugins.microbot.util.math.Rs2Random;
 import net.runelite.client.plugins.microbot.util.menu.NewMenuEntry;
@@ -41,16 +46,17 @@ import net.runelite.client.plugins.microbot.util.widget.Rs2Widget;
 import net.runelite.client.plugins.microbot.api.npc.models.Rs2NpcModel;
 import net.runelite.client.plugins.microbot.api.tileobject.Rs2TileObjectQueryable;
 import net.runelite.client.plugins.microbot.api.tileobject.models.Rs2TileObjectModel;
-import net.runelite.client.plugins.microbot.api.tileitem.Rs2TileItemQueryable;
 import net.runelite.client.plugins.microbot.api.tileitem.models.Rs2TileItemModel;
 
 import java.awt.*;
 import java.awt.event.KeyEvent;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -59,6 +65,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiPredicate;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.swing.JOptionPane;
@@ -70,6 +77,7 @@ public class QuestScript extends Script {
     public static double version = 0.6;
 
     private static final long MISSING_REQUIREMENT_NOTIFY_INTERVAL_MS = 10_000L;
+    private static final Pattern KILL_WORD = Pattern.compile("\\bkill(?:s|ing|ed)?\\b", Pattern.CASE_INSENSITIVE);
     private static final Map<Integer, Long> lastMissingRequirementNotice = new HashMap<>();
 
     public static List<ItemRequirement> itemRequirements = new ArrayList<>();
@@ -95,6 +103,7 @@ public class QuestScript extends Script {
     private final Set<Integer> everHeldItemRequirementIds = new HashSet<>();
 
     private static final int GROUND_PICKUP_RADIUS = 8;
+    private static final Pattern USE_ON = Pattern.compile("\\buse\\b.*?\\bon\\b", Pattern.CASE_INSENSITIVE);
     private static final int BANK_UNREACHABLE_LIMIT = 3;
     static final long BANK_UNREACHABLE_MIN_SPAN_MS = 15_000;
     static final long PICKUP_RESPAWN_WAIT_MS = 180_000;
@@ -102,6 +111,15 @@ public class QuestScript extends Script {
     private volatile long bankUnreachableSince = 0;
     static final long BANK_LOOKUP_RETRY_MS = 5_000;
     private volatile long bankUnreachableLastAttempt = 0;
+
+    static final Set<Integer> ENTRANA_BOAT_MONKS = Set.of(NpcID.SHIPMONK, NpcID.SHIPMONK1_B, NpcID.SHIPMONK1_C);
+    static final String ENTRANA_GEAR_BANK_STATUS = "Quest helper: banking weapons and armour for the Entrana boat";
+    static final String ENTRANA_BOAT_OPTION = "Yes, okay, I'm ready to go.";
+    private static final int ENTRANA_GEAR_DEPOSIT_WAIT_MS = 1_800;
+    static final int ENTRANA_BANK_OPEN_LIMIT = 3;
+    static final String ENTRANA_BANK_UNREACHABLE_REASON = "The quest helper could not open a bank to store your weapons and armour for the Entrana boat. "
+            + "Bank them yourself (rings and amulets can stay on), then turn the quest helper back on.";
+    private volatile int entranaBankOpenFailures = 0;
 
     QuestStep dialogueStartedStep = null;
 
@@ -136,6 +154,9 @@ public class QuestScript extends Script {
     private static final String OPTION_CHOICE_NEEDED_STATUS = "Quest helper: paused, I don't know which dialogue option to pick here. Choose it yourself (see the step text in the Quest Helper panel) and I will continue.";
     private static final String OPTION_RETRY_STATUS_PREFIX = "Quest helper: no matching dialogue option, retrying (";
     private static final String OPTION_CONTINUING_STATUS = "Quest helper: continuing";
+    static final String MANUAL_STEP_STATUS = "Quest helper: paused, this step is not automated. Do it yourself (see the step text in the Quest Helper panel) and I will continue.";
+    static final String NPC_WAIT_STATUS = "Quest helper: waiting for the NPC for this step to appear. Move to where it spawns (see the step text in the Quest Helper panel) and I will continue.";
+    private volatile Object manualStep;
     private static final int UNHANDLED_OPTION_CLOSE_WAIT_MS = 1_800;
     private volatile Object unhandledOptionStep;
     private volatile int unhandledOptionDismissals = 0;
@@ -161,6 +182,7 @@ public class QuestScript extends Script {
                     Rs2Player.waitForAnimation();
 
                 QuestStep questStep = getQuestHelperPlugin().getSelectedQuest().getCurrentStep().getActiveStep();
+                clearManualStepStatus(questStep);
 
                 if (Rs2Dialogue.isInDialogue() && dialogueStartedStep == null)
                     dialogueStartedStep = questStep;
@@ -185,6 +207,14 @@ public class QuestScript extends Script {
                                 noteOptionPressed(System.currentTimeMillis());
                                 return;
                             }
+                        }
+                    }
+
+                    for (var dialogChoice : dialogChoices) {
+                        if (isEntranaBoatOption(questStep, dialogChoice.getText())) {
+                            Rs2Keyboard.keyPress(dialogChoice.getOnKeyListener()[7].toString().charAt(0));
+                            noteOptionPressed(System.currentTimeMillis());
+                            return;
                         }
                     }
                 }
@@ -323,6 +353,10 @@ public class QuestScript extends Script {
 						return;
 					}
 
+					if (questStep instanceof DetailedQuestStep && bankEntranaGear((DetailedQuestStep) questStep)) {
+						return;
+					}
+
 					/**
 					 * This portion is needed when using item on another item in your inventory.
 					 * If we do not prioritize this, the script will think we are missing items
@@ -455,6 +489,32 @@ public class QuestScript extends Script {
         }
     }
 
+    boolean holdForPlayer(QuestStep step, String status) {
+        Microbot.status = status;
+        if (step == manualStep) {
+            return false;
+        }
+        manualStep = step;
+        return true;
+    }
+
+    void clearManualStepStatus(QuestStep activeStep) {
+        if (activeStep != null && activeStep == manualStep) {
+            return;
+        }
+        manualStep = null;
+        String status = Microbot.status;
+        if (MANUAL_STEP_STATUS.equals(status) || NPC_WAIT_STATUS.equals(status)) {
+            Microbot.status = OPTION_CONTINUING_STATUS;
+        }
+    }
+
+    static String manualStepNotice(QuestStep step) {
+        List<String> text = step == null ? null : step.getText();
+        String name = text == null || text.isEmpty() ? "the current step" : text.get(0);
+        return "Quest helper: paused, this step is not automated. Do it yourself and it will continue: " + name;
+    }
+
     static WorldPoint stepWorldPoint(QuestStep step) {
         if (!(step instanceof DetailedQuestStep)) {
             return null;
@@ -495,9 +555,11 @@ public class QuestScript extends Script {
         multiNpcTarget.release();
         dialogueRelocation.reset();
         clearRelocationWaitStatus();
+        clearManualStepStatus(null);
         unhandledOptionStep = null;
         resetUnhandledOptionDismissals();
         clearBankUnreachable();
+        entranaBankOpenFailures = 0;
         reset();
     }
 
@@ -508,8 +570,38 @@ public class QuestScript extends Script {
 			if (requirement instanceof ItemRequirement) {
 				var itemRequirement = (ItemRequirement) requirement;
 
+				// Hidden requirements (e.g. a disguise superseded by an alternative outfit) must not be auto-equipped,
+				// or two mutually exclusive outfits keep swapping and the step never runs.
+				if (!isRequirementShown(itemRequirement)) {
+					continue;
+				}
+
+				if (itemRequirement.mustBeEquipped() && itemRequirement instanceof ItemRequirements
+						&& ((ItemRequirements) itemRequirement).getLogicType() == LogicType.AND) {
+					// An outfit: getAllIds() flattens its pieces, so equip one missing piece at a time, and only when
+					// every piece is at hand, or a valid alternative outfit gets broken up for nothing.
+					List<ItemRequirement> pieces = ((ItemRequirements) itemRequirement).getItemRequirements();
+					boolean allAtHand = pieces.stream().allMatch(piece -> piece.getAllIds().stream()
+							.anyMatch(id -> Rs2Equipment.isWearing(id) || Rs2Inventory.contains(id)));
+					if (!allAtHand) {
+						notifyMissingRequirement(itemRequirement);
+						continue;
+					}
+					ItemRequirement nextPiece = pieces.stream()
+							.filter(piece -> piece.getAllIds().stream().noneMatch(Rs2Equipment::isWearing))
+							.findFirst().orElse(null);
+					if (nextPiece != null) {
+						Rs2Inventory.wear(nextPiece.getAllIds().stream().filter(Rs2Inventory::contains).findFirst().orElse(-1));
+						return true;
+					}
+					continue;
+				}
+
 				if (itemRequirement.mustBeEquipped()) {
-					if (!hasItemRequirementOnPlayer(itemRequirement)) {
+					// hasItemRequirementOnPlayer only checks equipment for must-be-equipped items,
+					// so an unworn copy in the inventory must be checked separately or it is never worn.
+					boolean inInventory = itemRequirement.getAllIds().stream().anyMatch(Rs2Inventory::contains);
+					if (!inInventory && !hasItemRequirementOnPlayer(itemRequirement)) {
 						notifyMissingRequirement(itemRequirement);
 						continue;
 					}
@@ -602,12 +694,55 @@ public class QuestScript extends Script {
 		return null;
 	}
 
+	/** Id of a lootable (not another player's) required drop near the player, checking every accepted id; -1 if none. */
+	private int requiredDropIdNearby(DetailedQuestStep step) {
+		for (Requirement requirement : step.getRequirements()) {
+			if (!(requirement instanceof ItemRequirement) || hasItemRequirementOnPlayer((ItemRequirement) requirement)) {
+				continue;
+			}
+			int id = lootableGroundId((ItemRequirement) requirement, GROUND_PICKUP_RADIUS);
+			if (id != -1) {
+				return id;
+			}
+		}
+		return -1;
+	}
+
+	/**
+	 * First accepted id of the requirement lying lootable within radius of the player; -1 if none.
+	 * Uses the player-relative within() so instance coordinates match, and evaluates the ownership
+	 * filter on the client thread.
+	 */
+	private int lootableGroundId(ItemRequirement itemRequirement, int radius) {
+		boolean ownDropsOnly = ownDropsOnly();
+		for (Integer id : itemRequirement.getAllIds()) {
+			if (id != null && id > 0 && Microbot.getRs2TileItemCache().query()
+					.withId(id)
+					.within(radius)
+					.where(item -> !ownDropsOnly || item.isLootAble())
+					.firstOnClientThread() != null) {
+				return id;
+			}
+		}
+		return -1;
+	}
+
+	/** Ironmen (incl. group) cannot take other players' drops; normal accounts can take public ones. */
+	private static boolean ownDropsOnly() {
+		return Rs2Player.isIronman() || Rs2Player.isGroupIronman();
+	}
+
+	private boolean isRequirementShown(ItemRequirement itemRequirement) {
+		return Microbot.getClientThread().runOnClientThreadOptional(
+				() -> itemRequirement.shouldDisplayText(Microbot.getClient())).orElse(true);
+	}
+
 	private boolean isOnGroundNear(ItemRequirement itemRequirement, WorldPoint point) {
-		int itemId = itemRequirement.getAllIds().stream().findFirst().orElse(itemRequirement.getId());
-		return itemId > 0 && Microbot.getRs2TileItemCache().query()
+		return itemRequirement.getAllIds().stream().anyMatch(itemId -> itemId != null && itemId > 0
+				&& Microbot.getRs2TileItemCache().query()
 				.withId(itemId)
 				.within(point, GROUND_PICKUP_RADIUS)
-				.first() != null;
+				.firstOnClientThread() != null);
 	}
 
 	boolean noteBankUnreachable(long now, long minSpanMs) {
@@ -1279,20 +1414,19 @@ public class QuestScript extends Script {
 		return combined;
 	}
 
-	private void updateEverHeldItemTracking(QuestHelper selectedQuest) {
+	void updateEverHeldItemTracking(QuestHelper selectedQuest) {
 		if (selectedQuest == null || selectedQuest.getQuest() == null) {
 			return;
 		}
 
 		int questId = selectedQuest.getQuest().getId();
 		if (questId != heldTrackingQuestId) {
-			heldTrackingQuestId = questId;
 			everHeldItemRequirementIds.clear();
 
-			QuestState state = null;
-			try {
-				state = selectedQuest.getQuest().getState(Microbot.getClient());
-			} catch (Exception ignored) {
+			QuestState state = Microbot.getClientThread().runOnClientThreadOptional(
+					() -> selectedQuest.getQuest().getState(Microbot.getClient())).orElse(null);
+			if (state != null) {
+				heldTrackingQuestId = questId;
 			}
 
 			if (state == QuestState.IN_PROGRESS) {
@@ -1576,6 +1710,138 @@ public class QuestScript extends Script {
 		return true;
 	}
 
+	private boolean bankEntranaGear(DetailedQuestStep questStep) {
+		if (!isEntranaBoatStep(questStep)) {
+			return false;
+		}
+
+		Set<Integer> keep = stepItemIds(questStep);
+		Map<Integer, String> worn = wornEntranaGear(keep);
+		Map<Integer, String> carried = carriedEntranaGear(keep);
+		if (worn.isEmpty() && carried.isEmpty()) {
+			entranaBankOpenFailures = 0;
+			return false;
+		}
+
+		Microbot.status = ENTRANA_GEAR_BANK_STATUS;
+		if (!Rs2Bank.isOpen()) {
+			Rs2Bank.walkToBankAndUseBank();
+			sleepUntil(Rs2Bank::isOpen, 15_000);
+			if (!Rs2Bank.isOpen()) {
+				if (++entranaBankOpenFailures >= ENTRANA_BANK_OPEN_LIMIT) {
+					entranaBankOpenFailures = 0;
+					stopQuesterWithReason(ENTRANA_BANK_UNREACHABLE_REASON, Level.WARN);
+				}
+				return true;
+			}
+		}
+		entranaBankOpenFailures = 0;
+
+		List<String> banked = new ArrayList<>();
+		List<String> stuck = new ArrayList<>();
+		for (Map.Entry<Integer, String> item : worn.entrySet()) {
+			int id = item.getKey();
+			Rs2Bank.depositEquippedItem(id);
+			if (sleepUntil(() -> !Rs2Equipment.isWearing(id), ENTRANA_GEAR_DEPOSIT_WAIT_MS)) {
+				banked.add(item.getValue());
+			} else {
+				stuck.add(item.getValue());
+			}
+		}
+		for (Map.Entry<Integer, String> item : carried.entrySet()) {
+			int id = item.getKey();
+			Rs2Bank.depositAll(id);
+			if (sleepUntil(() -> !Rs2Inventory.contains(id), ENTRANA_GEAR_DEPOSIT_WAIT_MS)) {
+				banked.add(item.getValue());
+			} else {
+				stuck.add(item.getValue());
+			}
+		}
+
+		Rs2Bank.closeBank();
+		sleepUntil(() -> !Rs2Bank.isOpen(), 3_000);
+
+		if (banked.isEmpty()) {
+			stopQuesterWithReason(entranaGearStuckReason(stuck), Level.WARN);
+		} else {
+			Microbot.log(entranaGearBankedMessage(banked), Level.INFO);
+		}
+		return true;
+	}
+
+	static String entranaGearStuckReason(Collection<String> names) {
+		return "Could not bank " + joinNames(names, "your weapons and armour")
+				+ " for the Entrana boat (your bank may be full). "
+				+ "Bank them yourself (rings and amulets can stay on), then turn the quest helper back on.";
+	}
+
+	static String entranaGearBankedMessage(Collection<String> names) {
+		return "Quest helper: banked " + joinNames(names, "your weapons and armour")
+				+ " before the Entrana boat. Rings and amulets were kept. "
+				+ "Bring a teleport tab or a ring or amulet teleport if you need to teleport away.";
+	}
+
+	private static String joinNames(Collection<String> names, String fallback) {
+		String joined = names.stream()
+				.filter(name -> name != null && !name.isEmpty())
+				.distinct()
+				.collect(Collectors.joining(", "));
+		return joined.isEmpty() ? fallback : joined;
+	}
+
+	static boolean isEntranaBoatStep(QuestStep step) {
+		return step instanceof NpcStep && ((NpcStep) step).allIds().stream().anyMatch(ENTRANA_BOAT_MONKS::contains);
+	}
+
+	static boolean isEntranaBoatOption(QuestStep step, String optionText) {
+		return optionText != null && optionText.endsWith(ENTRANA_BOAT_OPTION) && isEntranaBoatStep(step);
+	}
+
+	static boolean isEntranaGearSlot(int slot) {
+		return slot >= 0
+				&& slot != EquipmentInventorySlot.AMULET.getSlotIdx()
+				&& slot != EquipmentInventorySlot.RING.getSlotIdx();
+	}
+
+	static int equipmentSlot(ItemStats stats) {
+		if (stats == null || !stats.isEquipable() || stats.getEquipment() == null) {
+			return -1;
+		}
+		return stats.getEquipment().getSlot();
+	}
+
+	static Set<Integer> stepItemIds(DetailedQuestStep questStep) {
+		Set<Integer> ids = new HashSet<>();
+		for (Requirement requirement : questStep.getRequirements()) {
+			if (requirement instanceof ItemRequirement) {
+				ids.addAll(((ItemRequirement) requirement).getAllIds());
+			}
+		}
+		return ids;
+	}
+
+	private static Map<Integer, String> wornEntranaGear(Set<Integer> keep) {
+		return Rs2Equipment.all()
+				.filter(item -> isEntranaGearSlot(item.getSlot()) && !keep.contains(item.getId()))
+				.collect(Collectors.toMap(Rs2ItemModel::getId, Rs2ItemModel::getName, (a, b) -> a, LinkedHashMap::new));
+	}
+
+	private static Map<Integer, String> carriedEntranaGear(Set<Integer> keep) {
+		Map<Integer, String> items = Rs2Inventory.items()
+				.filter(item -> !keep.contains(item.getId()))
+				.collect(Collectors.toMap(Rs2ItemModel::getId, Rs2ItemModel::getName, (a, b) -> a, LinkedHashMap::new));
+		if (items.isEmpty()) {
+			return items;
+		}
+		Set<Integer> gear = Microbot.getClientThread().runOnClientThreadOptional(() -> items.keySet().stream()
+						.filter(id -> isEntranaGearSlot(equipmentSlot(Microbot.getItemManager()
+								.getItemStats(Microbot.getItemManager().canonicalize(id)))))
+						.collect(Collectors.toSet()))
+				.orElse(Collections.emptySet());
+		items.keySet().retainAll(gear);
+		return items;
+	}
+
 	private boolean hasMatchingGrandExchangeOffer(ItemRequirement itemRequirement) {
 		GrandExchangeOffer[] offers = Microbot.getClient().getGrandExchangeOffers();
 		if (offers == null) {
@@ -1636,18 +1902,22 @@ public class QuestScript extends Script {
 
 	private boolean lootRequirementItem(DetailedQuestStep questStep, ItemRequirement itemRequirement) {
 		WorldPoint worldPoint = questStep.getDefinedPoint() != null ? questStep.getDefinedPoint().getWorldPoint() : null;
-		int targetItemId = itemRequirement.getAllIds().stream().findFirst().orElse(itemRequirement.getId());
+		// Pick the id with the same radius the pickup uses, so an alternate id further out is not chosen.
+		int radius = worldPoint != null ? 10 : 20;
+		int groundId = lootableGroundId(itemRequirement, radius);
+		int targetItemId = groundId != -1 ? groundId
+				: itemRequirement.getAllIds().stream().findFirst().orElse(itemRequirement.getId());
 
 		if (worldPoint != null) {
 			if ((Rs2Walker.canReach(worldPoint) && worldPoint.distanceTo(Rs2Player.getWorldLocation()) < 2)
 					|| worldPoint.toWorldArea().hasLineOfSightTo(Microbot.getClient().getTopLevelWorldView(), Rs2Player.getWorldLocation().toWorldArea())
 					&& Rs2Camera.isTileOnScreen(LocalPoint.fromWorld(Microbot.getClient().getTopLevelWorldView(), worldPoint))) {
-				lootGroundItem(targetItemId, 10);
+				lootGroundItem(targetItemId, radius);
 			} else {
 				Rs2Walker.walkTo(worldPoint, 2);
 			}
 		} else {
-			lootGroundItem(targetItemId, 20);
+			lootGroundItem(targetItemId, radius);
 		}
 
 		return true;
@@ -1672,10 +1942,12 @@ public class QuestScript extends Script {
 	}
 
 	private boolean lootGroundItem(int itemId, int radius) {
-		Rs2TileItemModel item = new Rs2TileItemQueryable()
+		boolean ownDropsOnly = ownDropsOnly();
+		Rs2TileItemModel item = Microbot.getRs2TileItemCache().query()
 				.withId(itemId)
 				.within(radius)
-				.nearest();
+				.where(groundItem -> !ownDropsOnly || groundItem.isLootAble())
+				.nearestOnClientThread();
 
 		if (item == null) {
 			return false;
@@ -1727,10 +1999,25 @@ public class QuestScript extends Script {
                 .collect(Collectors.toList());
         Rs2NpcModel npc = npcs.stream().findFirst().orElse(null);
 
+        // Loot a required drop (e.g. Witch's Potion rat's tail) before attacking again, even when no target NPC
+        // is visible any more. The general missing-item handler is disabled for ironmen, but picking up your
+        // own drop is always fine.
+        if (step.getText().stream().anyMatch(x -> KILL_WORD.matcher(x).find())) {
+            int dropId = requiredDropIdNearby(step);
+            if (dropId != -1) {
+                lootGroundItem(dropId, GROUND_PICKUP_RADIUS);
+                return true;
+            }
+        }
+
         if (step.isAllowMultipleHighlights()) {
             npc = multiNpcTarget.select(step, npcs, Rs2NpcModel::getIndex, npcsHandled,
                     Comparator.comparing(x -> Rs2Player.getWorldLocation().distanceTo(x.getWorldLocation())),
                     System.currentTimeMillis());
+        }
+
+        if (npc != null) {
+            clearManualStepStatus(null);
         }
 
         // canReach() pathfinds through closed doors (the walker opens them en route), so canReach==true
@@ -1742,9 +2029,10 @@ public class QuestScript extends Script {
             }
             Rs2Walker.clearWalkingRoute("quest-helper:npc-step-visible-interact");
 
-            if (step.getText().stream().anyMatch(x -> x.toLowerCase().contains("kill"))) {
-                if (!Rs2Combat.inCombat()) {
-                    npc.click("Attack");
+            // Whole word only: "killer's knife" (Misthalin Mystery) is not a kill step, "killing" is.
+            if (attacksNpc(step.getText(), step.getIconItemID(), npc.getName())) {
+                if (!Rs2Combat.inCombat() && !npc.click("Attack")) {
+                    npc.click("Fight");
                 }
                 return true;
             }
@@ -1793,12 +2081,24 @@ public class QuestScript extends Script {
         } else if (npc != null && (!npc.hasLineOfSight() || !Rs2Walker.canReach(npc.getWorldLocation()))) {
             Rs2Walker.walkTo(npc.getWorldLocation(), 2);
         } else {
-            if (step.getDefinedPoint().getWorldPoint().distanceTo(Rs2Player.getWorldLocation()) > 3) {
-                Rs2Walker.walkTo(step.getDefinedPoint().getWorldPoint(), 2);
+            WorldPoint stepPoint = stepWorldPoint(step);
+            if (stepPoint == null) {
+                holdForPlayer(step, NPC_WAIT_STATUS);
+                return false;
+            }
+            if (stepPoint.distanceTo(Rs2Player.getWorldLocation()) > 3) {
+                Rs2Walker.walkTo(stepPoint, 2);
                 return false;
             }
         }
         return true;
+    }
+
+    static boolean attacksNpc(List<String> stepText, int iconItemId, String npcName) {
+        if (stepText == null || stepText.stream().noneMatch(x -> x != null && KILL_WORD.matcher(x).find())) {
+            return false;
+        }
+        return iconItemId == -1 || !usesItemOn(stepText, npcName);
     }
 
 
@@ -1808,6 +2108,14 @@ public class QuestScript extends Script {
                 .map(Rs2TileObjectModel::new)
                 .findFirst().orElse(null);
         var itemId = step.getIconItemID();
+        if (itemId == -1 && usesItemOnObject(step, object)) {
+            // Many helpers mark the item to use with a highlighted requirement instead of addIcon
+            // (e.g. Ernest the Chicken: poisoned fish food on the fountain); a plain click would
+            // pick the object's default option instead. Only for "use ... on <this object>" steps:
+            // elsewhere a highlight can be a mere reminder (e.g. Mountain Daughter's rope when climbing
+            // the rocks), and some steps reuse another step's "use ... on" text (The Dig Site ladder).
+            itemId = highlightedCarriedItemId(step);
+        }
 
         List<Rs2TileObjectModel> stepObjects = step.getObjects().stream()
                 .filter(Objects::nonNull)
@@ -1917,6 +2225,34 @@ public class QuestScript extends Script {
         WorldPoint location = object.getWorldLocation();
         return step.getObjects().contains(object.getTileObject()) ? location : null;
     }
+
+	/** True when the step text says to use something on this object, by the object's name. */
+	private static boolean usesItemOnObject(DetailedQuestStep step, Rs2TileObjectModel object) {
+		return usesItemOn(step.getText(), object == null ? null : object.getName());
+	}
+
+	static boolean usesItemOn(List<String> stepText, String targetName) {
+		if (stepText == null || targetName == null || targetName.isBlank() || "null".equalsIgnoreCase(targetName)) {
+			return false;
+		}
+		String name = targetName.toLowerCase();
+		return stepText.stream().filter(Objects::nonNull).anyMatch(text -> {
+			Matcher matcher = USE_ON.matcher(text);
+			return matcher.find() && text.substring(matcher.end()).toLowerCase().contains(name);
+		});
+	}
+
+	private static int highlightedCarriedItemId(DetailedQuestStep step) {
+		for (Requirement requirement : step.getRequirements()) {
+			if (requirement instanceof ItemRequirement && ((ItemRequirement) requirement).isHighlightInInventory()) {
+				int id = ((ItemRequirement) requirement).getAllIds().stream().filter(Rs2Inventory::contains).findFirst().orElse(-1);
+				if (id != -1) {
+					return id;
+				}
+			}
+		}
+		return -1;
+	}
 
     private static boolean isInteractableFromReachableTile(ObjectStep step, Rs2TileObjectModel object) {
         if (object.getTileObjectType() != TileObjectType.GAME) {
@@ -2104,7 +2440,17 @@ public class QuestScript extends Script {
 			}
 		}
 
+		if (!isUnautomatedStep(conditionalStep, definedPoint, usingItems)) {
+			clearManualStepStatus(null);
+		} else if (holdForPlayer(conditionalStep, MANUAL_STEP_STATUS)) {
+			Microbot.log(manualStepNotice(conditionalStep), Level.WARN);
+		}
+
 		return usingItems;
+	}
+
+	static boolean isUnautomatedStep(DetailedQuestStep step, WorldPoint definedPoint, boolean usingItems) {
+		return !usingItems && definedPoint == null && step.getClass() == DetailedQuestStep.class;
 	}
 
     private boolean applyWidgetStep(WidgetStep step) {
