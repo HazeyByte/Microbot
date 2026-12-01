@@ -14,7 +14,9 @@ import net.runelite.client.plugins.microbot.accountselector.TerminalLogoutHold;
 import net.runelite.client.plugins.microbot.breakhandler.BreakPreparation;
 import net.runelite.client.plugins.microbot.util.antiban.enums.PlaySchedule;
 import net.runelite.client.plugins.microbot.util.discord.Rs2Discord;
+import net.runelite.client.plugins.microbot.util.security.LoginLatch;
 import net.runelite.client.plugins.microbot.util.security.LoginManager;
+import net.runelite.client.plugins.microbot.util.security.LoginOutcome;
 import net.runelite.client.plugins.microbot.util.world.RegionPreference;
 import net.runelite.client.plugins.microbot.util.world.Rs2WorldUtil;
 import net.runelite.client.plugins.microbot.util.world.WorldSelectionMode;
@@ -180,6 +182,67 @@ public class BreakHandlerV2LoginRecoveryTest {
         Instant nextAttempt = (Instant) getField("nextLoginAttemptAt");
         assertTrue(nextAttempt.isAfter(Instant.now().plusSeconds(80)));
         assertTrue(nextAttempt.isBefore(Instant.now().plusSeconds(91)));
+        assertEquals(BreakHandlerV2State.LOGIN_REQUESTED, BreakHandlerV2State.getCurrentState());
+    }
+
+    @Test
+    public void heldInputOrABusyLoginDoesNotSpendARetry() throws Exception {
+        setField("activeProfile", profile());
+        BreakHandlerV2State.setState(BreakHandlerV2State.LOGIN_REQUESTED);
+
+        loginManager.when(LoginManager::inputHeld).thenReturn(true);
+        invoke("handleLoginRequested");
+        loginManager.when(LoginManager::inputHeld).thenReturn(false);
+        loginManager.when(LoginManager::isLoginAttemptActive).thenReturn(true);
+        invoke("handleLoginRequested");
+
+        loginManager.verify(() -> LoginManager.login(anyString(), anyString(), anyInt()), never());
+        assertEquals(0, getField("loginRetryCount"));
+        assertNull(getField("nextLoginAttemptAt"));
+        assertEquals(BreakHandlerV2State.LOGIN_REQUESTED, BreakHandlerV2State.getCurrentState());
+    }
+
+    @Test
+    public void loginRefusedForHeldInputOrABusyTurnDoesNotSpendARetry() throws Exception {
+        // the turn or the input changes between Break Handler's check and LoginManager's
+        setField("activeProfile", profile());
+        when(client.getWorld()).thenReturn(308);
+        loginManager.when(() -> LoginManager.login(anyString(), anyString(), anyInt())).thenReturn(false);
+        BreakHandlerV2State.setState(BreakHandlerV2State.LOGIN_REQUESTED);
+
+        for (LoginManager.Refusal refusal : new LoginManager.Refusal[] {LoginManager.Refusal.BUSY, LoginManager.Refusal.INPUT_HELD}) {
+            loginManager.when(LoginManager::lastRefusal).thenReturn(refusal);
+            invoke("handleLoginRequested");
+        }
+
+        loginManager.verify(() -> LoginManager.login(anyString(), anyString(), anyInt()), Mockito.times(2));
+        assertEquals(0, getField("loginRetryCount"));
+        assertNull(getField("nextLoginAttemptAt"));
+        assertEquals(BreakHandlerV2State.LOGIN_REQUESTED, BreakHandlerV2State.getCurrentState());
+    }
+
+    @Test
+    public void latchedProfileIsNotRetriedOrCounted() throws Exception {
+        setField("activeProfile", profile());
+        when(client.getWorld()).thenReturn(308);
+        BreakHandlerV2State.setState(BreakHandlerV2State.LOGIN_REQUESTED);
+        try {
+            LoginLatch.set("player", LoginOutcome.BAD_CREDENTIALS);
+            invoke("handleLoginRequested");
+            invoke("handleLoginRequested");
+            loginManager.verify(() -> LoginManager.login(anyString(), anyString(), anyInt()), never());
+
+            // the latch is set between Break Handler's check and LoginManager's
+            LoginLatch.clear("player");
+            loginManager.when(() -> LoginManager.login(anyString(), anyString(), anyInt())).thenReturn(false);
+            loginManager.when(LoginManager::lastRefusal).thenReturn(LoginManager.Refusal.LATCHED);
+            invoke("handleLoginRequested");
+        } finally {
+            LoginLatch.clear("player");
+        }
+
+        assertEquals(0, getField("loginRetryCount"));
+        assertNull(getField("nextLoginAttemptAt"));
         assertEquals(BreakHandlerV2State.LOGIN_REQUESTED, BreakHandlerV2State.getCurrentState());
     }
 
