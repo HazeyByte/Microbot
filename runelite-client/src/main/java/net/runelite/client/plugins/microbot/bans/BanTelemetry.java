@@ -19,6 +19,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
@@ -45,6 +46,7 @@ import net.runelite.client.plugins.microbot.Microbot;
 import net.runelite.client.plugins.microbot.MicrobotApi;
 import net.runelite.client.plugins.microbot.MicrobotConfig;
 import net.runelite.client.plugins.microbot.alerts.ClientAlertReporter;
+import net.runelite.client.plugins.microbot.alerts.ClientLinkToken;
 import net.runelite.client.plugins.microbot.externalplugins.MicrobotPluginManager;
 import net.runelite.client.plugins.microbot.util.security.JagexCredentials;
 import net.runelite.client.rs.auth.JagexAuthService;
@@ -86,10 +88,12 @@ public class BanTelemetry
 	private String cachedKey;
 	private String cachedIdentity;
 	private final Supplier<String> selection;
+	private final BooleanSupplier proxied;
+	private final BooleanSupplier linked;
 	private volatile String launchSelection;
 	private volatile boolean launchSelectionKnown;
 	private String cachedIdentityKey;
-	private String lastLoggedInKey;
+	private volatile String lastLoggedInKey;
 	private String identityKeyAtLastLogin;
 	private String playerNameAtLastLogin;
 	private boolean onBanScreen;
@@ -97,15 +101,17 @@ public class BanTelemetry
 	@Inject
 	BanTelemetry(Client client, ClientThread clientThread, PluginManager pluginManager, MicrobotPluginManager microbotPluginManager,
 		MicrobotApi microbotApi, ClientSessionManager clientSessionManager, ScheduledExecutorService executor, MicrobotConfig config,
-		ConfigManager configManager, Notifier notifier, Gson gson, @Named("disableTelemetry") boolean disableTelemetry)
+		ConfigManager configManager, Notifier notifier, Gson gson, @Named("disableTelemetry") boolean disableTelemetry, ClientLinkToken clientLinkToken)
 	{
 		this(client, clientThread, pluginManager, microbotPluginManager, microbotApi, clientSessionManager, executor, config,
-			configManager, notifier, gson, disableTelemetry, new File(new File(RuneLite.RUNELITE_DIR, "microbot"), "ban-ledger").toPath(), null);
+			configManager, notifier, gson, disableTelemetry, new File(new File(RuneLite.RUNELITE_DIR, "microbot"), "ban-ledger").toPath(), null, null,
+			() -> clientLinkToken.get().isPresent());
 	}
 
 	BanTelemetry(Client client, ClientThread clientThread, PluginManager pluginManager, MicrobotPluginManager microbotPluginManager,
 		MicrobotApi microbotApi, ClientSessionManager clientSessionManager, ScheduledExecutorService executor, MicrobotConfig config,
-		ConfigManager configManager, Notifier notifier, Gson gson, boolean disableTelemetry, Path ledgerDir, Supplier<String> selection)
+		ConfigManager configManager, Notifier notifier, Gson gson, boolean disableTelemetry, Path ledgerDir, Supplier<String> selection,
+		BooleanSupplier proxied, BooleanSupplier linked)
 	{
 		this.client = client;
 		this.clientThread = clientThread;
@@ -120,6 +126,8 @@ public class BanTelemetry
 		this.disableTelemetry = disableTelemetry;
 		this.ledger = new BanLedger(ledgerDir, gson, Clock.systemUTC());
 		this.selection = selection != null ? selection : () -> JagexAuthService.selectedAccount().orElseGet(this::launchSelection);
+		this.proxied = proxied != null ? proxied : BanTelemetry::socksProxyConfigured;
+		this.linked = linked != null ? linked : () -> false;
 	}
 
 	public void start()
@@ -207,7 +215,7 @@ public class BanTelemetry
 		boolean member = client.getVarpValue(VarPlayerID.ACCOUNT_CREDIT) > 0;
 		int totalLevel = client.getTotalLevel();
 		boolean breaks = breakHandlerActive();
-		if (config.banReports() != BanReportMode.NEVER)
+		if (reportMode() != BanReportMode.NEVER)
 		{
 			addPendingRuntime(BanLedger.split(scripts, elapsed));
 		}
@@ -267,7 +275,7 @@ public class BanTelemetry
 			return;
 		}
 
-		BanReportMode mode = config.banReports();
+		BanReportMode mode = reportMode();
 		if (mode == BanReportMode.NEVER)
 		{
 			return;
@@ -324,6 +332,10 @@ public class BanTelemetry
 		}
 		JsonObject payload = report.get();
 		payload.addProperty("sessionId", sessionId.toString());
+		if (proxied.getAsBoolean())
+		{
+			payload.addProperty("proxied", true);
+		}
 		microbotApi.submitBanReport(payload).thenAccept(sent ->
 		{
 			if (sent)
@@ -346,9 +358,14 @@ public class BanTelemetry
 			+ "the next time this account shows the screen."));
 	}
 
+	BanReportMode reportMode()
+	{
+		return config.banReports().resolve(linked.getAsBoolean());
+	}
+
 	CompletableFuture<?> flushRuntime()
 	{
-		if (config.banReports() == BanReportMode.NEVER)
+		if (reportMode() == BanReportMode.NEVER)
 		{
 			synchronized (pendingRuntime)
 			{
@@ -373,6 +390,12 @@ public class BanTelemetry
 		}
 		JsonObject payload = new JsonObject();
 		payload.addProperty("sessionId", sessionId.toString());
+		String accountKey = lastLoggedInKey;
+		if (accountKey != null && proxied.getAsBoolean())
+		{
+			payload.addProperty("proxied", true);
+			payload.addProperty("accountKey", accountKey);
+		}
 		JsonArray plugins = new JsonArray();
 		batch.forEach((plugin, seconds) ->
 		{
@@ -397,6 +420,12 @@ public class BanTelemetry
 		{
 			seconds.forEach((plugin, value) -> pendingRuntime.merge(plugin, value, (a, b) -> Math.min(a + b, MAX_PENDING_SECONDS)));
 		}
+	}
+
+	static boolean socksProxyConfigured()
+	{
+		String host = System.getProperty("socksProxyHost");
+		return host != null && !host.isBlank();
 	}
 
 	private String currentAccountKey()

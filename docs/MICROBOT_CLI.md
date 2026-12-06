@@ -121,6 +121,11 @@ Widgets are the game's UI elements (interfaces, buttons, toggles, text). Use the
 ./microbot-cli inventory interact "Lobster" "Eat"
 ./microbot-cli inventory interact "Bronze sword" "Wield"
 
+# Use an item on another item, the nearest object, or the nearest NPC
+./microbot-cli inventory use "Tinderbox" "Logs"
+./microbot-cli inventory use "Raw beef" "Fire" --object
+./microbot-cli inventory use "Bones" "Dog" --npc
+
 # Drop a single item
 ./microbot-cli inventory drop "Logs"
 
@@ -144,6 +149,9 @@ Widgets are the game's UI elements (interfaces, buttons, toggles, text). Use the
 
 # Interact with the nearest NPC with that id
 ./microbot-cli npcs interact --id 3010 "Attack"
+
+# Interact with one specific NPC instance (index from `npcs`), e.g. when several share an id
+./microbot-cli npcs interact --index 23258 "Attack"
 ```
 
 ### Objects
@@ -157,6 +165,9 @@ Game objects include trees, rocks, doors, bank booths, furnaces, and all other w
 
 # Interact with the nearest matching object
 ./microbot-cli objects interact "Oak tree" "Chop down"
+
+# Interact with the nearest object with a specific id (when several share a name)
+./microbot-cli objects interact --id 141 "Open"
 ./microbot-cli objects interact "Bank booth" "Bank"
 ```
 
@@ -244,15 +255,15 @@ Plan a route without moving, to see why a walk fails or takes a strange route:
 # Check login status (game state, profile, world, error detection)
 ./microbot-cli login
 
-# Trigger login using active profile
+# Log in with the active profile (blocks until success or failure, 60 s timeout by default)
 ./microbot-cli login now
 
 # Login to a specific world
 ./microbot-cli login now --world 360
 
-# Login and wait until logged in (blocks until success or timeout)
-./microbot-cli login wait --timeout 60
-./microbot-cli login wait --timeout 60 --world 450
+# Wait longer than the default 60 s
+./microbot-cli login now --timeout 120
+./microbot-cli login now --timeout 120 --world 450
 ```
 
 When on the login screen, the status response includes `loginIndex` and `loginError` for detecting issues like non-member accounts on members worlds (`loginIndex: 34`), banned accounts (`loginIndex: 14`), or invalid credentials (`loginIndex: 4`).
