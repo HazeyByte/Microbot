@@ -36,6 +36,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Client;
 import net.runelite.api.Constants;
+import net.runelite.client.plugins.microbot.clientmode.ClientModeManager;
 import net.runelite.api.GameState;
 import net.runelite.api.Player;
 import net.runelite.api.events.GameStateChanged;
@@ -165,6 +166,7 @@ public class ClientUI
 	private BufferedImage consoleIconOpen;
 	private BufferedImage consoleIconClosed;
 	private boolean consoleVisible;
+	private Component gameCover;
 	private boolean sidebarTabRestored;
 	private boolean updatingNavigation;
 	private boolean closing;
@@ -554,6 +556,12 @@ public class ClientUI
 				@Override
 				public void windowGainedFocus(WindowEvent e)
 				{
+					// a window first shown after a hidden launch has nothing focused, so keys would go nowhere
+					Component owner = KeyboardFocusManager.getCurrentKeyboardFocusManager().getFocusOwner();
+					if (owner == null || owner == frame || owner == frame.getRootPane())
+					{
+						giveClientFocus();
+					}
 				}
 
 				@Override
@@ -766,8 +774,11 @@ public class ClientUI
 				frame.setLocationRelativeTo(frame.getOwner());
 			}
 
-			// Show frame
-			frame.setVisible(true);
+			// Show frame, unless launched with --client-mode=headless
+			if (ClientModeManager.showWindowAtLaunch())
+			{
+				frame.setVisible(true);
+			}
 			// On macos setResizable needs to be called after setVisible
 			frame.setResizable(!config.lockWindowSize());
 			frame.toFront();
@@ -1449,6 +1460,11 @@ public class ClientUI
 
 	private void giveClientFocus()
 	{
+		if (gameCover != null)
+		{
+			gameCover.requestFocusInWindow(); // typing must not reach the covered game
+			return;
+		}
 		final Canvas c = ((Client) client).getCanvas();
 		if (c != null)
 		{
@@ -1951,6 +1967,35 @@ public class ClientUI
 		@Override
 		public void invalidateLayout(Container target)
 		{
+		}
+	}
+
+	/** Puts a component where the game is drawn, or null to show the game again. Call on the EDT. */
+	public void setGameCover(Component cover)
+	{
+		boolean changed = gameCover != cover;
+		gameCover = cover;
+		if (clientPanel != null)
+		{
+			clientPanel.setGameCover(cover);
+			if (changed && frame != null && frame.isFocused())
+			{
+				giveClientFocus();
+			}
+		}
+	}
+
+	/**
+	 * Shows or hides the client window; the game keeps running either way. Showing does not take focus from the app
+	 * in use: {@link #forceFocus()} is for that. Call on the EDT.
+	 */
+	public void setWindowVisible(boolean visible)
+	{
+		if (frame != null && frame.isVisible() != visible)
+		{
+			frame.setAutoRequestFocus(false);
+			frame.setVisible(visible);
+			frame.setAutoRequestFocus(true);
 		}
 	}
 }

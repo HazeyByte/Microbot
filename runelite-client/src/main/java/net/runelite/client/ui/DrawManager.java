@@ -59,6 +59,12 @@ public class DrawManager
 		nextFrame.add(nextFrameListener);
 	}
 
+	/** True when a caller is waiting for the next drawn frame. */
+	public boolean hasPendingFrameRequest()
+	{
+		return !nextFrame.isEmpty();
+	}
+
 	public void processDrawComplete(Supplier<Image> imageSupplier)
 	{
 		for (Runnable everyFrameListener : everyFrame)

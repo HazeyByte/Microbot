@@ -9,6 +9,7 @@ import net.runelite.client.config.ConfigItem;
 import net.runelite.client.config.ConfigSection;
 import net.runelite.client.config.Range;
 import net.runelite.client.plugins.microbot.bans.BanReportMode;
+import net.runelite.client.plugins.microbot.clientmode.ClientMode;
 import net.runelite.client.plugins.microbot.util.security.HopBudget;
 
 @ConfigGroup(MicrobotConfig.configGroup)
@@ -22,6 +23,57 @@ public interface MicrobotConfig extends Config
 		position = 0
 	)
 	String generalSection = "generalSection";
+
+	@ConfigSection(
+		name = "Client mode",
+		description = "How much of the game this client draws. Scripts and plugins run the same in every mode.",
+		position = 1
+	)
+	String clientModeSection = "clientModeSection";
+
+	String keyClientMode = "clientMode";
+	@ConfigItem(
+		keyName = keyClientMode,
+		name = "Mode",
+		description = "Normal draws the game. Minimised keeps this window and shows what the account is doing in place of the game. " +
+			"Headless also hides this window: bring it back from the launcher or agent server, or by restarting. " +
+			"A client always starts in Normal unless the launcher starts it in another mode.",
+		position = 0,
+		section = clientModeSection
+	)
+	default ClientMode clientMode()
+	{
+		return ClientMode.NORMAL;
+	}
+
+	String keyPreviewIntervalMs = "previewIntervalMs";
+	@Range(min = 0, max = 60_000)
+	@ConfigItem(
+		keyName = keyPreviewIntervalMs,
+		name = "Preview interval (ms)",
+		description = "When the game is not being drawn, a screenshot or thumbnail request makes the client draw one real frame. " +
+			"This is the least time between two of those; a request inside it gets the last frame. 0 gives every request a fresh frame.",
+		position = 1,
+		section = clientModeSection
+	)
+	default int previewIntervalMs()
+	{
+		return 1000;
+	}
+
+	String keyTrayShowsStatus = "trayShowsStatus";
+	@ConfigItem(
+		keyName = keyTrayShowsStatus,
+		name = "Show status in the tray tooltip",
+		description = "The client's tray icon names the account and its mode. With this on it also shows what the account " +
+			"is doing (for example the running script's status). Turn it off on a shared or recorded screen.",
+		position = 2,
+		section = clientModeSection
+	)
+	default boolean trayShowsStatus()
+	{
+		return true;
+	}
 
 	String keyDisableLevelUpInterface = "disableLevelUpInterface";
 	@ConfigItem(

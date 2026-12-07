@@ -27,6 +27,7 @@ import net.runelite.client.plugins.microbot.accountselector.TerminalLogoutHold;
 import net.runelite.client.plugins.microbot.alerts.ClientAlertReporter;
 import net.runelite.client.plugins.microbot.externalplugins.PluginResources;
 import net.runelite.client.plugins.microbot.bans.BanTelemetry;
+import net.runelite.client.plugins.microbot.clientmode.ClientModeManager;
 import net.runelite.client.plugins.microbot.alerts.DashboardSync;
 import net.runelite.client.plugins.microbot.alerts.DeviceLinkFlow;
 import net.runelite.client.plugins.microbot.diagnostics.BugReportTracker;
@@ -193,6 +194,9 @@ public class MicrobotPlugin extends Plugin
 
 	@Inject
 	private MicrobotTour tour;
+
+	@Inject
+	private ClientModeManager clientModeManager;
 	
 	// Widget change tracking for overlay cache invalidation
 	private volatile boolean widgetLayoutChanged = false;
@@ -231,6 +235,7 @@ public class MicrobotPlugin extends Plugin
 		dashboardSync.start();
 		eventBus.register(deviceLinkFlow);
 		eventBus.register(terminalLogoutHold);
+		eventBus.register(clientModeManager);
 
 		// Initialize the cached configuration in GameChatAppender
 		GameChatAppender.updateConfiguration(
@@ -318,6 +323,7 @@ public class MicrobotPlugin extends Plugin
 		dashboardSync.stop();
 		eventBus.unregister(deviceLinkFlow);
 		eventBus.unregister(terminalLogoutHold);
+		eventBus.unregister(clientModeManager);
 		deviceLinkFlow.stop();
 		microbotVersionChecker.shutdown();
 		if (inputSyncTimer != null)
@@ -708,6 +714,9 @@ public class MicrobotPlugin extends Plugin
 					break;
 				case MicrobotConfig.keyDisableInputYielding:
 					InputArbiter.setDisabled(microbotConfig.disableInputYielding());
+					break;
+				case MicrobotConfig.keyClientMode:
+					clientModeManager.setMode(microbotConfig.clientMode());
 					break;
 				case MicrobotConfig.keyInputMotionThresholdPx:
 					InputArbiter.setMotionThresholdPx(microbotConfig.inputMotionThresholdPx());
