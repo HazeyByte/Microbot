@@ -117,6 +117,7 @@ import javax.net.ssl.TrustManagerFactory;
 import javax.net.ssl.X509TrustManager;
 import javax.swing.*;
 import java.applet.Applet;
+import net.runelite.client.plugins.microbot.clientmode.ClientModeManager;
 import java.awt.*;
 import java.io.File;
 import java.io.IOException;
@@ -229,6 +230,7 @@ public class RuneLite
 			.defaultsTo(RuneLiteProperties.getJavConfig());
 		parser.accepts("disable-telemetry", "Disable telemetry");
         parser.accepts("disable-walker-update", "Disable updates for the static walker");
+		parser.accepts("client-mode", "normal, minimised (no game drawing) or headless (no window, no game drawing)").withRequiredArg();
 		parser.accepts("profile", "Configuration profile to use").withRequiredArg();
 		parser.accepts("character", "Character name to use").withRequiredArg();
 		parser.accepts("noupdate", "Skips the launcher update");
@@ -245,6 +247,7 @@ public class RuneLite
 
 		parser.accepts("help", "Show this text").forHelp();
 		OptionSet options = parser.parse(args);
+		ClientModeManager.setLaunchMode((String) options.valueOf("client-mode"));
 
         if (options.has("clean-jagex-launcher")) {
             System.out.println("clean-jagex-launcher option is enabled. This will delete your credentials.properties file to allow logging in with a username/password");
@@ -557,6 +560,8 @@ public class RuneLite
 		SplashScreen.stop();
 
 		clientUI.show();
+		// after the plugins have started, so a renderer plugin that is on can be stopped
+		injector.getInstance(ClientModeManager.class).applyLaunchMode();
 
 		client.unblockStartup();
 
