@@ -18,6 +18,8 @@ import net.runelite.client.plugins.devtools.MovementFlag;
 import net.runelite.client.plugins.microbot.Microbot;
 import net.runelite.client.plugins.microbot.globval.enums.InterfaceTab;
 import net.runelite.client.plugins.microbot.shortestpath.*;
+import net.runelite.client.plugins.microbot.shortestpath.pathfinder.CollisionMap;
+import net.runelite.client.plugins.microbot.shortestpath.pathfinder.PathfinderConfig;
 import net.runelite.client.plugins.microbot.util.bank.Rs2Bank;
 import net.runelite.client.plugins.microbot.util.bank.enums.BankLocation;
 import net.runelite.client.plugins.microbot.util.camera.Rs2Camera;
@@ -45,6 +47,7 @@ import net.runelite.client.plugins.microbot.util.leaguetransport.SeasonalTranspo
 import net.runelite.client.plugins.microbot.util.leaguetransport.SeasonalTransportHandlers;
 import net.runelite.client.plugins.microbot.util.logging.Rs2LogRateLimit;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import org.slf4j.event.Level;
@@ -61,6 +64,7 @@ import net.runelite.client.plugins.microbot.util.walker.door.Rs2DoorDetection;
 import net.runelite.client.plugins.microbot.util.walker.door.Rs2DoorProbe;
 import net.runelite.client.plugins.microbot.util.walker.door.Rs2DoorAheadResolver;
 import net.runelite.client.plugins.microbot.util.walker.door.Rs2DoorGeometry;
+import net.runelite.client.plugins.microbot.util.walker.geometry.RouteFinishPolicy;
 import net.runelite.client.plugins.microbot.util.walker.geometry.SceneClickPolicy;
 import net.runelite.client.plugins.microbot.util.walker.geometry.WalkerPathGeometry;
 import net.runelite.client.plugins.microbot.util.walker.obstacle.MineableResolver;
@@ -120,6 +124,13 @@ final class Rs2WalkerMovement {
 
     private static WorldPoint routeClickSessionTarget;
     private static int routeClicksSinceMinimap;
+    /** Aim and visible reach of the last main-route selection, for click_mode; -1 aim = plain jittered reach. */
+    private static volatile int lastAimReach = -1;
+    private static volatile int lastVisibleReach;
+    /** Canvas tiles shrink with distance: 2026-11-07, exact 5 of 6 within 12 tiles, 5 of 10 past 20. */
+    static final int ROUTE_CANVAS_REACH_TILES = 14;
+    /** The anchor counts as the player's position only this close; further out it is a waypoint ahead. */
+    static final int PLAYER_ON_ANCHOR_TILES = 2;
     private static int nextMinimapClickAt = ThreadLocalRandom.current().nextInt(2, 8);
     static final SceneClickPolicy SCENE_CLICKS = SceneClickPolicy.create();
     static final int SCENE_WALK_CONFIRM_TIMEOUT_MS = 600;
@@ -143,12 +154,20 @@ final class Rs2WalkerMovement {
         return Math.max(minTiles, Math.min(visibleRadius, capTiles));
     }
 
+    /** The steady route click's reach: what the live zoom shows, up to {@link Rs2Walker#ROUTE_STRIDE_REACH_CAP}. */
+    static int routeStrideReach() {
+        return reachWithCap(ROUTE_STRIDE_REACH_CAP);
+    }
+
     /** Shell wrapper: the live zoom read, clamped to [functional floor, BFS horizon]. */
     static int normalMinimapReach() {
+        return reachWithCap(ZOOMED_OUT_MINIMAP_REACH_CAP);
+    }
+
+    private static int reachWithCap(int capTiles) {
         try {
             return zoomAwareMinimapReach(Microbot.getClient().getMinimapZoom(),
-                    MIN_MINIMAP_REACH_EUCLIDEAN, ZOOMED_OUT_MINIMAP_REACH_CAP,
-                    NORMAL_MINIMAP_REACH_EUCLIDEAN);
+                    MIN_MINIMAP_REACH_EUCLIDEAN, capTiles, NORMAL_MINIMAP_REACH_EUCLIDEAN);
         } catch (Exception e) {
             return NORMAL_MINIMAP_REACH_EUCLIDEAN;
         }
@@ -164,6 +183,15 @@ final class Rs2WalkerMovement {
         }
         routeState.firstMovementClickMarked = true;
         WebWalkLog.tmark(phase, System.currentTimeMillis() - startedAt, target, at, detail);
+    }
+
+    /**
+     * A player retaliating against an attacker is animating and interacting, so never idle: the stall
+     * recovery replanned and left them standing in the fight. Standing still in combat for the whole
+     * stall threshold is a stall too, and the way out is a route click.
+     */
+    static boolean stallRecoveryMayClick(boolean idle, boolean moving, boolean inCombat) {
+        return idle || (inCombat && !moving);
     }
 
     static boolean shouldRunActiveRouteIdleNudge(boolean idleNudgeDue,
@@ -302,10 +330,25 @@ final class Rs2WalkerMovement {
                                                      int maxEuclidean,
                                                      boolean allowDirectionalFallback,
                                                      int rawAnchorIndex) {
+        return clickMiniMapOrFallback(rawPath, target, playerLoc, maxEuclidean, allowDirectionalFallback,
+                rawAnchorIndex, false);
+    }
+
+    /**
+     * @param modePolicy choose the first click by {@link RouteClickModePolicy} (main route click only)
+     *                   instead of the every-2-to-7-clicks minimap cadence; the fallback chain is the same
+     */
+    static WorldPoint clickMiniMapOrFallback(List<WorldPoint> rawPath,
+                                                     WorldPoint target,
+                                                     WorldPoint playerLoc,
+                                                     int maxEuclidean,
+                                                     boolean allowDirectionalFallback,
+                                                     int rawAnchorIndex,
+                                                     boolean modePolicy) {
         long passT0 = System.currentTimeMillis();
         try {
             return clickMiniMapOrFallbackInner(rawPath, target, playerLoc, maxEuclidean,
-                    allowDirectionalFallback, rawAnchorIndex);
+                    allowDirectionalFallback, rawAnchorIndex, modePolicy);
         } finally {
             WalkPassStats.clickIssueMs.addAndGet(System.currentTimeMillis() - passT0);
         }
@@ -316,7 +359,8 @@ final class Rs2WalkerMovement {
                                                      WorldPoint playerLoc,
                                                      int maxEuclidean,
                                                      boolean allowDirectionalFallback,
-                                                     int rawAnchorIndex) {
+                                                     int rawAnchorIndex,
+                                                     boolean modePolicy) {
         if (target == null || playerLoc == null || target.equals(playerLoc)) {
             return null;
         }
@@ -325,41 +369,96 @@ final class Rs2WalkerMovement {
             routeClicksSinceMinimap = 0;
             nextMinimapClickAt = ThreadLocalRandom.current().nextInt(2, 8);
         }
-        boolean tryMinimapFirst = routeClicksSinceMinimap >= nextMinimapClickAt;
+        boolean tryMinimapFirst;
+        String firstReason;
+        if (modePolicy) {
+            boolean hasRoute = rawPath != null && !rawPath.isEmpty();
+            int fromIdx = hasRoute
+                    ? playerRouteIndex(rawPath, playerLoc, rawAnchorIndex, () -> getClosestTileIndex(rawPath, playerLoc))
+                    : -1;
+            int steps = hasRoute ? RouteClickModePolicy.stepsToBoundary(rawPath, fromIdx) : 0;
+            tryMinimapFirst = RouteClickModePolicy.preferMinimap(steps, RouteClickModePolicy.sessionCanvasShare(),
+                    ThreadLocalRandom.current().nextDouble());
+            // Only paid when the minimap would otherwise win: a door scan per click is not free.
+            String tightSpot = tryMinimapFirst ? tightSpotAhead(rawPath, fromIdx, playerLoc, target) : null;
+            if (tightSpot != null) {
+                tryMinimapFirst = false;
+            }
+            firstReason = tryMinimapFirst ? "open-ground"
+                    : tightSpot != null ? tightSpot
+                    : steps <= RouteClickModePolicy.APPROACH_STEPS ? "approach" : "share";
+        } else {
+            tryMinimapFirst = routeClicksSinceMinimap >= nextMinimapClickAt;
+            firstReason = tryMinimapFirst ? "cadence" : "primary";
+        }
         if (tryMinimapFirst && walkMiniMap(target)) {
             routeClicksSinceMinimap = 0;
             nextMinimapClickAt = ThreadLocalRandom.current().nextInt(2, 8);
             WebWalkLog.spDebug("route_minimap_click | to={} player={} cadence={}",
                     compactWorldPoint(target), compactWorldPoint(playerLoc), nextMinimapClickAt);
+            logClickMode(modePolicy, "minimap", firstReason, target, playerLoc);
             return target;
         }
         WorldPoint sceneFallback = walkRawPathSceneTargetToward(rawPath, target, playerLoc,
                 maxEuclidean, rawAnchorIndex);
         if (sceneFallback != null) {
             routeClicksSinceMinimap++;
+            logClickMode(modePolicy, "canvas", canvasReason(tryMinimapFirst, firstReason), sceneFallback, playerLoc);
             return sceneFallback;
         }
-        if (walkFastCanvasOnScreenOnly(target, true)) {
+        if ((!Rs2Walker.minimapFirstRouteClicks() || withinCanvasReach(target, playerLoc))
+                && walkFastCanvasOnScreenOnly(target, true)) {
             routeClicksSinceMinimap++;
             WebWalkLog.spDebug("route_scene_click | to={} player={}",
                     compactWorldPoint(target), compactWorldPoint(playerLoc));
+            logClickMode(modePolicy, "canvas", canvasReason(tryMinimapFirst, firstReason), target, playerLoc);
             return target;
         }
         if (walkMiniMap(target)) {
             routeClicksSinceMinimap = 0;
+            logClickMode(modePolicy, "minimap", "fallback", target, playerLoc);
             return target;
         }
         WorldPoint rawFallback = walkRawPathMiniMapTargetToward(rawPath, target, playerLoc,
                 maxEuclidean, rawAnchorIndex);
         if (rawFallback != null) {
             routeClicksSinceMinimap = 0;
+            logClickMode(modePolicy, "minimap", "raw-fallback", rawFallback, playerLoc);
             return rawFallback;
         }
         if (allowDirectionalFallback && walkMiniMapToward(target, playerLoc, maxEuclidean)) {
             routeClicksSinceMinimap = 0;
+            logClickMode(modePolicy, "minimap", "directional", target, playerLoc);
             return target;
         }
         return null;
+    }
+
+    /** Canvas scene search reach: the 14-tile cap with minimap-first, upstream's 32 without. */
+    static int canvasSceneReach() {
+        return Rs2Walker.minimapFirstRouteClicks() ? ROUTE_CANVAS_REACH_TILES : LEGACY_CANVAS_SCENE_REACH_TILES;
+    }
+
+    /** Upstream's canvas scene search reach, used with minimap-first off. */
+    static final int LEGACY_CANVAS_SCENE_REACH_TILES = 32;
+
+    /** Canvas scene search anchor: the player's own index with minimap-first, upstream's anchor without. */
+    static int canvasSceneAnchor(List<WorldPoint> rawPath, WorldPoint playerLoc, int rawAnchorIndex) {
+        return Rs2Walker.minimapFirstRouteClicks() ? sceneScanAnchor(rawPath, playerLoc, rawAnchorIndex) : rawAnchorIndex;
+    }
+
+    /** A radius, as the 14-tile evidence was measured; distanceTo2D's square let a diagonal click 19.8 out. */
+    static boolean withinCanvasReach(WorldPoint target, WorldPoint playerLoc) {
+        int dx = target.getX() - playerLoc.getX();
+        int dy = target.getY() - playerLoc.getY();
+        return dx * dx + dy * dy <= ROUTE_CANVAS_REACH_TILES * ROUTE_CANVAS_REACH_TILES;
+    }
+
+    /** One INFO line per route click: the menu log shows a minimap click only as "Cancel". */
+    private static void logClickMode(boolean measured, String mode, String reason, WorldPoint to, WorldPoint player) {
+        WebWalkLog.spInfo("click_mode | mode={} reason={} reach={} to={} player={} dist={}", mode, reason,
+                consumeReachTag(measured), compactWorldPoint(to), compactWorldPoint(player),
+                player.distanceTo(to));
     }
 
     static WorldPoint walkRawPathSceneTargetToward(List<WorldPoint> rawPath,
@@ -583,7 +682,10 @@ final class Rs2WalkerMovement {
     }
 
     /** Hands the door-bearing walled edge to recovery so it approaches the door instead of replanning. */
-    private static void rememberWalledDoorEdge(WorldPoint[] edge) {
+    static void rememberWalledDoorEdge(WorldPoint[] edge) {
+        if (doorAttemptLedger.isStruckOut(edge[0], edge[1])) {
+            return;
+        }
         routeState.walledDoorEdgeFrom = edge[0];
         routeState.walledDoorEdgeTo = edge[1];
         routeState.walledDoorEdgeAtMs = System.currentTimeMillis();
@@ -678,22 +780,142 @@ final class Rs2WalkerMovement {
      * </ol>
      * Returns {@code null} when neither exists; the caller then falls back to wall-distance nudging
      * plus {@link #findReachableRejoinRawPathPoint} rejoin handling.
+     *
+     * @param minimapAim aim at the edge of what the minimap shows along the route (main route click
+     *                   only); falls back to the plain jittered selection when nothing qualifies
      */
     static WorldPoint selectRouteClickTarget(List<WorldPoint> rawPath, WorldPoint playerLoc,
-                                                     int maxEuclidean, int rawAnchorIndex) {
+                                                     int maxEuclidean, int rawAnchorIndex, boolean minimapAim) {
         long passT0 = System.currentTimeMillis();
         try {
-            return selectRouteClickTargetInner(rawPath, playerLoc, maxEuclidean, rawAnchorIndex);
+            return selectRouteClickTargetInner(rawPath, playerLoc, maxEuclidean, rawAnchorIndex, minimapAim);
         } finally {
             WalkPassStats.clickSelectMs.addAndGet(System.currentTimeMillis() - passT0);
         }
     }
 
+    /**
+     * The player's own index on the raw route. processWalk's anchor is mapped from the next smoothed
+     * waypoint, usually 10-22 tiles ahead, so measuring reach or approach from it skips the stretch
+     * the player is about to walk.
+     */
+    static int playerRouteIndex(List<WorldPoint> rawPath, WorldPoint playerLoc, int rawAnchorIndex,
+                                IntSupplier closestIndex) {
+        if (rawAnchorIndex >= 0 && rawAnchorIndex < rawPath.size()) {
+            WorldPoint anchor = rawPath.get(rawAnchorIndex);
+            if (anchor != null && anchor.distanceTo(playerLoc) <= PLAYER_ON_ANCHOR_TILES) {
+                return rawAnchorIndex;
+            }
+        }
+        return closestIndex.getAsInt();
+    }
+
+    static String reachTag(int aim, int visible) {
+        return aim < 0 ? "-" : aim + "/" + visible;
+    }
+
+    /** Only clicks that went through the aimed selection carry its measurement; others log "-". */
+    static String clickReachTag(boolean measured, int aim, int visible) {
+        return measured ? reachTag(aim, visible) : "-";
+    }
+
+    static void recordAim(int aim, int visible) {
+        lastAimReach = aim;
+        lastVisibleReach = visible;
+    }
+
+    /**
+     * A measurement belongs to the one click its selection chose. Clearing it here stops a later click
+     * that skipped selection (an instance, a different caller) from reporting it.
+     */
+    static String consumeReachTag(boolean measured) {
+        String tag = clickReachTag(measured, lastAimReach, lastVisibleReach);
+        recordAim(-1, 0);
+        return tag;
+    }
+
+    /**
+     * "narrow" or "door" when the route up to the click target needs tile precision, else null. The
+     * corridor check reads the static collision map (cheap, any thread); the door check is one
+     * client-thread scene scan, so it runs second.
+     */
+    static String tightSpotAhead(List<WorldPoint> rawPath, int fromIdx, WorldPoint playerLoc, WorldPoint clickTarget) {
+        if (rawPath == null || rawPath.isEmpty() || playerLoc == null) {
+            return null;
+        }
+        int window = RouteClickModePolicy.tightSpotWindow(rawPath, fromIdx, clickTarget);
+        PathfinderConfig config = Rs2PathApi.getPathfinderConfig();
+        CollisionMap map = config == null ? null : config.getMap();
+        // An unloaded region reads as walls everywhere; treat it as open rather than as a corridor.
+        if (map != null && RouteClickModePolicy.narrowAhead(rawPath, fromIdx, window,
+                (x, y, z, dx, dy) -> !map.hasRegion(x, y) || map.canStep(x, y, z, dx, dy))) {
+            return "narrow";
+        }
+        // Door test and positions in one client-thread hop: both read live scene state. One query filtered
+        // by type and distance: two unfiltered whole-scene scans and sorts ran on every minimap click.
+        List<WorldPoint> doors = Microbot.getClientThread().runOnClientThreadOptional(() -> {
+            List<WorldPoint> tiles = new ArrayList<>();
+            for (var model : Microbot.getRs2TileObjectCache().query().fromWorldView()
+                    .ofType(TileObjectType.WALL, TileObjectType.GAME).within(playerLoc, window + 1).toList()) {
+                TileObject object = model.getTileObject();
+                if (object != null && Rs2DoorDetection.isDoorLikeSceneObject(object)) {
+                    tiles.add(object.getWorldLocation());
+                }
+            }
+            return tiles;
+        }).orElse(Collections.emptyList());
+        return RouteClickModePolicy.doorAhead(rawPath, fromIdx, window, doors)
+                ? "door" : null;
+    }
+
+    /** A canvas click that follows a minimap-first attempt means the minimap click failed. */
+    static String canvasReason(boolean triedMinimapFirst, String firstReason) {
+        return triedMinimapFirst ? "minimap-miss" : firstReason;
+    }
+
+    /**
+     * Aim distance for a minimap-aimed click: a {@link RouteClickAim} draw up to the furthest route tile
+     * the minimap shows. -1 keeps the plain jittered reach: when the minimap shows less of the route
+     * than a useful click, the old selection (and its fallbacks) is better.
+     */
+    static int minimapAimReach(int maxEuclidean, int visible) {
+        ThreadLocalRandom random = ThreadLocalRandom.current();
+        return minimapAimReach(maxEuclidean, visible, random.nextDouble() < RouteClickAim.SHORT_HOP_CHANCE,
+                random.nextDouble());
+    }
+
+    static int minimapAimReach(int maxEuclidean, int visible, boolean shortHop, double u) {
+        if (visible < ROUTE_CLICK_REACH_MIN_TILES) {
+            return -1;
+        }
+        return RouteClickAim.aim(ROUTE_CLICK_REACH_MIN_TILES, Math.min(visible, maxEuclidean), shortHop, u);
+    }
+
     private static WorldPoint selectRouteClickTargetInner(List<WorldPoint> rawPath, WorldPoint playerLoc,
-                                                     int maxEuclidean, int rawAnchorIndex) {
+                                                     int maxEuclidean, int rawAnchorIndex, boolean minimapAim) {
         if (rawPath == null || rawPath.isEmpty() || playerLoc == null) {
             routeState.lastRouteClickTier = "norawpath";
             return null;
+        }
+        recordAim(-1, 0);
+        if (minimapAim) {
+            int fromIdx = playerRouteIndex(rawPath, playerLoc, rawAnchorIndex,
+                    () -> getClosestTileIndex(rawPath, playerLoc));
+            Set<WorldPoint> onMinimap = RouteMinimapReach.visibleTilesLive(rawPath, fromIdx, playerLoc,
+                    maxEuclidean);
+            int visible = RouteMinimapReach.maxDistance(onMinimap, playerLoc);
+            int aimed = minimapAimReach(maxEuclidean, visible);
+            recordAim(aimed, visible);
+            if (aimed >= 0) {
+                // From the player, not processWalk's anchor up to 22 tiles ahead: the wall gate only works
+                // next to the player, so a scan started ahead picked tiles behind walls (F2P-16: 4 -> 11 refusals).
+                WorldPoint selected = selectRouteClickTargetWithRetries(rawPath, playerLoc, aimed, maxEuclidean,
+                        fromIdx, tile -> onMinimap.contains(tile) && Rs2Walker.isKnownWalkableOrUnloaded(tile), false);
+                if (selected != null) {
+                    return selected;
+                }
+                recordAim(-1, visible);
+            }
         }
         // Anti-ban: vary HOW FAR ALONG the route we click. Selection otherwise always returns the
         // furthest candidate inside a fixed radius, so every click covers the same tile span — a
@@ -701,14 +923,23 @@ final class Rs2WalkerMovement {
         // forward we pick, never sideways, so the target stays on the planned route (#20). Lateral
         // tile offsets are the wrong axis and were removed for exactly that reason (#15); lateral
         // randomness belongs inside the tile (click-point jitter), not in tile selection.
-        int jitteredReach = routeClickReach(maxEuclidean);
-        WorldPoint selected = selectRouteClickTargetAnchored(rawPath, playerLoc, jitteredReach, rawAnchorIndex);
+        return selectRouteClickTargetWithRetries(rawPath, playerLoc, routeClickReach(maxEuclidean), maxEuclidean,
+                rawAnchorIndex, Rs2Walker::isKnownWalkableOrUnloaded, true);
+    }
+
+    /** @param retryFromPlayer false when {@code rawAnchorIndex} already is the player's route index */
+    static WorldPoint selectRouteClickTargetWithRetries(List<WorldPoint> rawPath, WorldPoint playerLoc,
+                                                               int jitteredReach, int maxEuclidean,
+                                                               int rawAnchorIndex, Predicate<WorldPoint> isCandidate,
+                                                               boolean retryFromPlayer) {
+        WorldPoint selected = selectRouteClickTargetAnchored(rawPath, playerLoc, jitteredReach, rawAnchorIndex,
+                isCandidate);
         if (selected == null && jitteredReach < maxEuclidean) {
             // A shortened reach must never be the reason selection fails — that would drop the click
             // onto the caller's off-route wall-nudge clamp. Retry at full reach before giving up.
-            selected = selectRouteClickTargetAnchored(rawPath, playerLoc, maxEuclidean, rawAnchorIndex);
+            selected = selectRouteClickTargetAnchored(rawPath, playerLoc, maxEuclidean, rawAnchorIndex, isCandidate);
         }
-        if (selected == null && rawAnchorIndex >= 0) {
+        if (selected == null && rawAnchorIndex >= 0 && retryFromPlayer) {
             // The smoothed->raw anchor can point past the player's vicinity (stale mapping, sparse
             // smoothing, or a replanned route). The anchored forward scan then breaks immediately on
             // the Euclidean bound and yields nothing for EVERY predicate — which is exactly the
@@ -717,9 +948,9 @@ final class Rs2WalkerMovement {
             // Keep the jitter on this path too. The player-anchored retry fires on most first clicks
             // of a route, so using full reach here bypassed the reach variation exactly where it is
             // most visible — measured click distances clustered at 9.0-10.0 instead of spreading.
-            selected = selectRouteClickTargetAnchored(rawPath, playerLoc, jitteredReach, -1);
+            selected = selectRouteClickTargetAnchored(rawPath, playerLoc, jitteredReach, -1, isCandidate);
             if (selected == null && jitteredReach < maxEuclidean) {
-                selected = selectRouteClickTargetAnchored(rawPath, playerLoc, maxEuclidean, -1);
+                selected = selectRouteClickTargetAnchored(rawPath, playerLoc, maxEuclidean, -1, isCandidate);
             }
             if (selected != null) {
                 routeState.lastRouteClickTier = routeState.lastRouteClickTier + "@player";
@@ -746,7 +977,8 @@ final class Rs2WalkerMovement {
     }
 
     static WorldPoint selectRouteClickTargetAnchored(List<WorldPoint> rawPath, WorldPoint playerLoc,
-                                                             int maxEuclidean, int rawAnchorIndex) {
+                                                             int maxEuclidean, int rawAnchorIndex,
+                                                             Predicate<WorldPoint> isCandidate) {
         // Click the furthest forward point ON THE RAW ROUTE that is within minimap reach.
         //
         // A minimap click is resolved by the GAME's own pathing, so line of sight is irrelevant to
@@ -761,7 +993,7 @@ final class Rs2WalkerMovement {
         // from a lack of line of sight. Pending doors/gates are handled by
         // handlePendingDoorBeforeRouteClick, not by shortening the click.
         WorldPoint forward = findFurthestRawPathPointMatchingGated(rawPath, playerLoc, maxEuclidean,
-                rawAnchorIndex, Rs2Walker::isKnownWalkableOrUnloaded);
+                rawAnchorIndex, isCandidate);
         if (forward != null && !forward.equals(playerLoc)) {
             routeState.lastRouteClickTier = "route";
             return forward;
@@ -807,12 +1039,13 @@ final class Rs2WalkerMovement {
         }
 
         // Scene reach is independent of minimap zoom and near-checkpoint click jitter.
-        final int sceneReach = 32;
+        final int sceneReach = canvasSceneReach();
         Map<WorldPoint, Integer> reachable = Rs2Tile.getReachableTilesFromTile(playerLoc, sceneReach + 2);
         if (reachable == null || reachable.isEmpty()) {
             return null;
         }
-        int anchor = WalkerPathGeometry.rawPathForwardAnchorIndex(rawPath, playerLoc, rawAnchorIndex,
+        int anchor = WalkerPathGeometry.rawPathForwardAnchorIndex(rawPath, playerLoc,
+                canvasSceneAnchor(rawPath, playerLoc, rawAnchorIndex),
                 ROUTE_PROGRESS_FORWARD_SEARCH_TILES, () -> getClosestTileIndex(rawPath, playerLoc), reachable);
         if (anchor < 0) {
             return null;
@@ -938,7 +1171,7 @@ final class Rs2WalkerMovement {
             return false;
         }
         return tryIssueRouteMovementClick(rawPath, path, target, configuredDistance, "interim close route click",
-                normalMinimapReach(), false);
+                Rs2Walker.mainRouteClickReach(normalMinimapReach()), false);
     }
 
     static String routeMovementClickPhase(String logLabel) {
@@ -998,6 +1231,10 @@ final class Rs2WalkerMovement {
                 .identifier(0)
                 .itemId(0)
                 .option("Walk here");
+        // Not on the client thread: the mouse would wait on the thread that is waiting on the mouse.
+        if (!onClientThread && Rs2Walker.minimapFirstRouteClicks()) {
+            entry.walkAim(worldPoint, Rs2WalkerMovement::sceneCanvasPoint);
+        }
 
         Microbot.doInvoke(entry,
                 new Rectangle(canvasX, canvasY, client.getCanvasWidth(), client.getCanvasHeight()));
@@ -1005,7 +1242,10 @@ final class Rs2WalkerMovement {
             return true;
         }
         LocalPoint[] observed = awaitSceneWalkDestination(worldPoint, before);
-        SceneClickPolicy.Outcome outcome = SceneClickPolicy.classify(before, observed[0], observed[1]);
+        SceneClickPolicy.Outcome outcome = SceneClickPolicy.classify(before, observed[0], observed[1], observed[2]);
+        WebWalkLog.spInfo("scene_click_result | outcome={} errorTiles={} headingElsewhere={} to={}", outcome,
+                SceneClickPolicy.destinationErrorTiles(observed[0], observed[1]), before != null,
+                compactWorldPoint(worldPoint));
         if (SCENE_CLICKS.record(outcome, System.currentTimeMillis())) {
             log.info("[Walker] Scene clicks failed repeatedly; using minimap for {}ms", SceneClickPolicy.SUPPRESSION_MS);
         }
@@ -1017,14 +1257,26 @@ final class Rs2WalkerMovement {
         return true;
     }
 
-    private static LocalPoint[] awaitSceneWalkDestination(WorldPoint worldPoint, LocalPoint before) {
+    /** Where the game is walking the player, or null when it is not. */
+    static WorldPoint headingTile() {
+        return Microbot.getClientThread().runOnClientThreadOptional(Rs2WalkerMovement::readHeadingTile).orElse(null);
+    }
+
+    private static WorldPoint readHeadingTile() {
+        LocalPoint destination = Microbot.getClient().getLocalDestinationLocation();
+        return destination == null ? null : WorldPoint.fromLocalInstance(Microbot.getClient(), destination);
+    }
+
+    static LocalPoint[] awaitSceneWalkDestination(WorldPoint worldPoint, LocalPoint before) {
         Supplier<LocalPoint[]> snapshot = () -> Microbot.getClientThread().runOnClientThreadOptional(() ->
-                new LocalPoint[] {Microbot.getClient().getLocalDestinationLocation(), localPointForWorld(worldPoint)})
-                .orElse(new LocalPoint[2]);
+                new LocalPoint[] {Microbot.getClient().getLocalDestinationLocation(), localPointForWorld(worldPoint),
+                        Microbot.getClient().getLocalPlayer() == null ? null
+                                : Microbot.getClient().getLocalPlayer().getLocalLocation()})
+                .orElse(new LocalPoint[3]);
         LocalPoint[][] latest = {snapshot.get()};
         sleepUntil(() -> {
             latest[0] = snapshot.get();
-            return SceneClickPolicy.isSettled(before, latest[0][0], latest[0][1]);
+            return SceneClickPolicy.isSettled(before, latest[0][0], latest[0][1], latest[0][2]);
         }, () -> { }, SCENE_WALK_CONFIRM_TIMEOUT_MS, SCENE_WALK_CONFIRM_POLL_MS);
         return latest[0];
     }
@@ -1106,9 +1358,13 @@ final class Rs2WalkerMovement {
         int finishTh = tightFinishThreshold(target, end, distance);
 
         int initialDist = playerLoc.distanceTo(target);
-        if (initialDist <= finishTh) {
+        if (initialDist <= finishTh || arrivedAtBlockedGoalApproach(playerLoc, target, end, distance)) {
             setTarget(null, "rs2walker:tryDirectShortWalk:already-within-distance");
             return WalkerState.ARRIVED;
+        }
+        // Clicking the tile under the player moves nothing; the walk settles its endpoint instead.
+        if (playerLoc.equals(end)) {
+            return WalkerState.MOVING;
         }
 
         final int directClickMaxDistance = 13;
@@ -1145,12 +1401,16 @@ final class Rs2WalkerMovement {
                     POST_DOOR_NUDGE_SUPPRESS_TRY_DIRECT_MS);
             return WalkerState.MOVING;
         }
-
         Set<WorldPoint> finishZone = randomizedFinishZone(target, end, distance);
         if (finishZone.contains(playerLoc)) {
             setTarget(null, "rs2walker:tryDirectShortWalk:already-in-finish-zone");
             return WalkerState.ARRIVED;
         }
+        WorldPoint heading = headingTile();
+        if (RouteFinishPolicy.alreadyHeadingToFinish(heading, target, finishTh) || finishZone.contains(heading)) {
+            return awaitDirectShortArrival(target, end, distance, finishTh, finishZone, false);
+        }
+
         WorldPoint clickTile = pickFinishTile(finishZone, end);
         boolean routeBacked = rawPath != null && !rawPath.isEmpty();
         int rawAnchorIndex = routeBacked ? rawAnchorIndexForPathPosition(rawPath, path, playerLoc) : -1;
@@ -1218,11 +1478,17 @@ final class Rs2WalkerMovement {
         }
 
         WorldPoint afterClick = Rs2Player.getWorldLocation();
-        if (afterClick != null && (afterClick.distanceTo(target) <= finishTh || finishZone.contains(afterClick))) {
+        if (afterClick != null && (afterClick.distanceTo(target) <= finishTh || finishZone.contains(afterClick)
+                || arrivedAtBlockedGoalApproach(afterClick, target, end, distance))) {
             setTarget(null, "rs2walker:tryDirectShortWalk:arrived-after-click");
             return WalkerState.ARRIVED;
         }
 
+        return awaitDirectShortArrival(target, end, distance, finishTh, finishZone, firstClick);
+    }
+
+    private static WalkerState awaitDirectShortArrival(WorldPoint target, WorldPoint end, int distance, int finishTh,
+                                                       Set<WorldPoint> finishZone, boolean firstClick) {
         long arrivalWaitStartedAtMs = System.currentTimeMillis();
         boolean arrivedOrStopped = sleepUntil(() -> {
             WorldPoint now = Rs2Player.getWorldLocation();
@@ -1237,7 +1503,8 @@ final class Rs2WalkerMovement {
         }
 
         WorldPoint afterWalk = Rs2Player.getWorldLocation();
-        if (afterWalk != null && (afterWalk.distanceTo(target) <= finishTh || finishZone.contains(afterWalk))) {
+        if (afterWalk != null && (afterWalk.distanceTo(target) <= finishTh || finishZone.contains(afterWalk)
+                || arrivedAtBlockedGoalApproach(afterWalk, target, end, distance))) {
             setTarget(null, "rs2walker:tryDirectShortWalk:arrived-after-walk");
             return WalkerState.ARRIVED;
         }
@@ -1588,5 +1855,16 @@ final class Rs2WalkerMovement {
      */
     static int shortWalkDirectPathCeiling(int chebyshevDistance) {
         return Math.max(60, chebyshevDistance * 3);
+    }
+
+    /** An anchor past the canvas search would find nothing and send a tight spot to the minimap. */
+    static int sceneScanAnchor(List<WorldPoint> rawPath, WorldPoint playerLoc, int rawAnchorIndex) {
+        return playerRouteIndex(rawPath, playerLoc, rawAnchorIndex, () -> getClosestTileIndex(rawPath, playerLoc));
+    }
+
+    /** Reads live collision, so it runs on the client thread; a failed read says the tile is not seen. */
+    static boolean seesTile(WorldPoint from, WorldPoint to) {
+        return Microbot.getClientThread().runOnClientThreadOptional(() -> from.toWorldArea().hasLineOfSightTo(
+                Microbot.getClient().getTopLevelWorldView(), to.toWorldArea())).orElse(false);
     }
 }

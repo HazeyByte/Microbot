@@ -490,7 +490,7 @@ public interface ShortestPathConfig extends Config {
     @ConfigItem(
             keyName = "finishDistance",
             name = "Finish distance",
-            description = "Distance from the target tile at which the path should be ended (-1 for never)",
+            description = "Distance from the target tile at which the path should be ended (-1: never clear the drawn path; walks treat it as 0)",
             position = 29,
             section = sectionSettings
     )
@@ -763,6 +763,18 @@ public interface ShortestPathConfig extends Config {
             section = sectionAdvanced
     )
     default boolean walkWithBankedTransports() {
+        return false;
+    }
+
+    @ConfigItem(
+            keyName = "minimapFirstRouteClicks",
+            name = "Minimap-first route clicks",
+            description = "Experimental. Route clicks prefer the minimap on open ground, reach as far as the minimap shows "
+                    + "and use the canvas near doors, corridors and the goal.<br>Off: the standard route clicking.",
+            position = 7,
+            section = sectionAdvanced
+    )
+    default boolean minimapFirstRouteClicks() {
         return false;
     }
 

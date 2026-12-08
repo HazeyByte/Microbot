@@ -21,6 +21,7 @@ import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.plugins.microbot.agentserver.handler.*;
+import net.runelite.client.plugins.microbot.clientmode.ClientModeManager;
 import net.runelite.client.plugins.microbot.externalplugins.MicrobotPluginManager;
 import net.runelite.client.ui.DrawManager;
 import net.runelite.client.util.ResetResistantAttachment;
@@ -70,6 +71,9 @@ public class AgentServerPlugin extends Plugin {
 	private DrawManager drawManager;
 
 	@Inject
+	private ClientModeManager clientModeManager;
+
+	@Inject
 	private MicrobotPluginManager microbotPluginManager;
 
 	private HttpServer server;
@@ -84,7 +88,7 @@ public class AgentServerPlugin extends Plugin {
 	private volatile boolean stealthActive = false;
 	private static final long STEALTH_IDLE_GRACE_MS = 20_000;
 
-	static Gson createGson() {
+	public static Gson createGson() {
 		JsonSerializer<Collection<?>> collectionSerializer = (src, type, ctx) -> {
 			JsonArray array = new JsonArray();
 			for (Object element : src) {
@@ -205,7 +209,8 @@ public class AgentServerPlugin extends Plugin {
 				new VarChangesHandler(gson),
 				new TileHandler(gson),
 				new PluginHubHandler(gson, microbotPluginManager, maxResults),
-				new GrandExchangeHandler(gson)
+				new GrandExchangeHandler(gson),
+				new ClientHandler(gson, client, configManager, clientModeManager)
 		));
 		List<String> paths = new ArrayList<>();
 		for (AgentHandler handler : handlers) {

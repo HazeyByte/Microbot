@@ -54,6 +54,23 @@ public final class SceneClickPolicy {
         return after.equals(before) ? Outcome.MISSED : Outcome.DIVERTED;
     }
 
+    /**
+     * No destination with the player already on the tile means the click finished before it was read. The
+     * same scene tile, not "under a tile away": a position mid-step is 65 units from a tile it never reached.
+     */
+    public static Outcome classify(LocalPoint before, LocalPoint after, LocalPoint intended, LocalPoint player) {
+        if (after == null && intended != null && player != null
+                && player.getSceneX() == intended.getSceneX() && player.getSceneY() == intended.getSceneY()) {
+            return Outcome.CONFIRMED;
+        }
+        return classify(before, after, intended);
+    }
+
+    /** Also settled when there is no destination because the player already stands on the tile. */
+    public static boolean isSettled(LocalPoint before, LocalPoint after, LocalPoint intended, LocalPoint player) {
+        return isSettled(before, after, intended) || classify(before, after, intended, player) == Outcome.CONFIRMED;
+    }
+
     public static boolean isSettled(LocalPoint before, LocalPoint after, LocalPoint intended) {
         return after != null && (!after.equals(before) || classify(before, after, intended) == Outcome.CONFIRMED);
     }

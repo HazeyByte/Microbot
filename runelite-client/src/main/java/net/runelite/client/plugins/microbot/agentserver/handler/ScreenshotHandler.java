@@ -51,6 +51,12 @@ public class ScreenshotHandler extends AgentHandler {
 			sendJson(exchange, 500, errorResponse("Failed to capture screenshot - no frame available"));
 			return;
 		}
+		// thumbnails for a client manager: ?width=320 scales down before encoding
+		int width = getIntParam(params, "width", 0);
+		if (width > 0 && width < screenshot.getWidth()) {
+			int height = Math.max(1, screenshot.getHeight() * width / screenshot.getWidth());
+			screenshot = ImageUtil.resizeImage(screenshot, width, height);
+		}
 
 		if (save) {
 			String dir = params.getOrDefault("dir", System.getProperty("user.home") + "/.runelite/test-results/screenshots");

@@ -104,8 +104,36 @@ public class Rs2ItemModel {
      */
     private void ensureCompositionLoaded() {
         if (itemComposition == null && id > 0) {
-            Microbot.getClientThread().runOnClientThreadOptional(() -> Microbot.getClient().getItemDefinition(id)).ifPresent(this::initializeFromComposition);
+            loadCompositions(List.of(this));
         }
+    }
+
+    /**
+     * Loads the missing definitions of these items in one client thread call. Loading them one by one waits for the
+     * client thread once per item, which took half a minute for a saved bank.
+     */
+    public static void loadCompositions(Collection<Rs2ItemModel> items) {
+        List<Rs2ItemModel> missing = new ArrayList<>();
+        for (Rs2ItemModel item : items) {
+            if (item.itemComposition == null && item.id > 0) {
+                missing.add(item);
+            }
+        }
+        if (missing.isEmpty()) {
+            return;
+        }
+        Microbot.getClientThread().runOnClientThreadOptional(() -> {
+            for (Rs2ItemModel item : missing) {
+                if (item.itemComposition != null) {
+                    continue; // another caller loaded it first
+                }
+                ItemComposition composition = Microbot.getClient().getItemDefinition(item.id);
+                if (composition != null) {
+                    item.initializeFromComposition(composition);
+                }
+            }
+            return true;
+        });
     }
 
     /**

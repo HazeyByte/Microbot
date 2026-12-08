@@ -42,6 +42,9 @@ A missing scene tile means no path: [movement gotcha 29](movement.md#29-null-che
 Scene walk clicks must not land under the side panel, chatbox or minimap: [movement gotcha 30](movement.md#30-in-resizable-mode-the-viewport-runs-under-the-side-panel-chatbox-and-minimap).
 
 Can't-reach recovery walks to the template tile, off the client thread: [movement gotcha 34](movement.md#34-walk-cant-reach-recovery-to-the-template-tile-off-the-client-thread).
+Main route clicks are minimap-first and aimed at the visible minimap: [movement gotcha 41](movement.md#41-the-main-route-click-is-minimap-first-and-aims-at-what-the-minimap-shows).
+
+Finish clicks, re-aiming ground clicks and long minimap strides: [movement gotcha 42](movement.md#42-finish-a-route-with-one-click-and-aim-ground-clicks-at-a-tile-not-a-pixel).
 
 A door beside a refused edge owns it for one claim window, then the edge is learned for this walk: [movement gotcha 35](movement.md#35-a-door-next-to-a-walled-edge-does-not-always-own-that-edge).
 
@@ -84,3 +87,7 @@ Append a new numbered entry. Do **not** delete or rewrite existing entries unles
 Required-supply stops must suppress AutoLogin without blocking the next run: [items gotcha 15](items.md#15-suppress-autologin-only-for-confirmed-terminal-supply-stops).
 
 Minigame teleport dropdown clicks and teleport pricing: [movement gotcha 32](movement.md#32-click-a-dropdown-row-on-the-row-not-with-a-placeholder-rectangle) and [gotcha 33](movement.md#33-price-teleport-hops-the-same-way-in-bank-vs-direct-as-in-the-pathfinder).
+
+Ready routes planned before a withdrawal or equip must be replanned: [movement gotcha 39](movement.md#39-do-not-reuse-a-ready-route-that-was-planned-with-different-transport-items).
+
+Terminal travel with a destination menu (Fossil Island rowboats): [movement gotcha 40](movement.md#40-a-terminal-travel-row-is-direct-only-if-the-click-itself-picks-the-destination).

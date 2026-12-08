@@ -1,5 +1,7 @@
 package net.runelite.client.plugins.microbot.testing;
 
+import net.runelite.client.plugins.microbot.util.events.WelcomeScreenDismiss;
+
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
@@ -110,14 +112,9 @@ public class TestRunnerPlugin extends Plugin {
     }
 
     private void dismissWelcomeScreen() {
-        boolean playVisible = Microbot.getClientThread().runOnClientThreadOptional(() -> {
-            Widget play = client.getWidget(InterfaceID.WelcomeScreen.PLAY);
-            return play != null && !play.isHidden();
-        }).orElse(false);
-        if (playVisible) {
-            log.info("[TestRunner] Dismissing the welcome screen");
-            Rs2Widget.clickWidget(InterfaceID.WelcomeScreen.PLAY);
-        }
+        Microbot.getClientThread().invoke(() -> {
+            WelcomeScreenDismiss.dismiss(client);
+        });
     }
 
     static int parseWorld(String value) {

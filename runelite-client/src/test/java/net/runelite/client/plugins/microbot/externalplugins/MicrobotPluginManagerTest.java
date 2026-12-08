@@ -301,6 +301,26 @@ public class MicrobotPluginManagerTest {
     }
 
     @Test
+    public void initDoesNotWaitForGithubReleases() throws Exception {
+        when(client.downloadManifest()).thenReturn(List.of(manifest));
+        AtomicReference<java.util.function.Consumer<com.google.gson.JsonArray>> pending = new AtomicReference<>();
+        doAnswer(call -> {
+            pending.set(call.getArgument(0));
+            return null;
+        }).when(client).fetchAllReleasesAsync(any());
+        when(client.parseVersionsFromReleases(eq(manifest), any())).thenReturn(List.of("1.2.3", "1.2.2"));
+
+        manager.init();
+
+        verify(client, never()).fetchAllReleases();
+        assertSame(manifest, manager.getManifestMap().get("FixturePlugin"));
+        assertTrue(manifest.getAvailableVersions().isEmpty());
+
+        pending.get().accept(new com.google.gson.JsonArray());
+        assertEquals(List.of("1.2.3", "1.2.2"), manifest.getAvailableVersions());
+    }
+
+    @Test
     public void hubPluginVersionFallsBackToLiveEntryWhenConfigIsMissing() throws Exception {
         Constructor<LivePluginManager.PluginEntry> constructor = LivePluginManager.PluginEntry.class.getDeclaredConstructor(
                 String.class, String.class, String.class, Path.class, boolean.class, String.class, List.class, String.class);

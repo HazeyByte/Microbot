@@ -298,6 +298,8 @@ public class MicrobotPluginListPanel extends MicrobotPluginPanel {
         JPanel topPanel = new JPanel();
         topPanel.setBorder(new EmptyBorder(10, 10, 4, 10));
         topPanel.setLayout(new BorderLayout(0, BORDER_OFFSET));
+        // hidden until a plugin queue has run this session
+        topPanel.add(new net.runelite.client.plugins.microbot.queue.QueueSidePanel(), BorderLayout.NORTH);
         topPanel.add(createSearchRow(), BorderLayout.CENTER);
         topPanel.add(createFilterRow(), BorderLayout.SOUTH);
         add(topPanel, BorderLayout.NORTH);

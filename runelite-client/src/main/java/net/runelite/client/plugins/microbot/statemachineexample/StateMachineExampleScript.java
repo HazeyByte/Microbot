@@ -181,13 +181,18 @@ public class StateMachineExampleScript extends StateMachineScript<StateMachineEx
 
         nearbyObjectCount = objects.size();
 
-        // Queryable API: find the nearest named object
-        Rs2TileObjectModel nearest = Microbot.getRs2TileObjectCache().query()
-                .where(obj -> obj.getName() != null && !obj.getName().equals("null"))
-                .within(10)
-                .nearest();
-
-        nearestObjectName = nearest != null ? nearest.getName() : "none";
+        // Queryable API: find the nearest named object. getName() reads the object definition on the client
+        // thread; run the whole query there in one hop (and range-filter first) instead of one hop per object.
+        nearestObjectName = Microbot.getClientThread().invoke(() -> {
+            Rs2TileObjectModel nearest = Microbot.getRs2TileObjectCache().query()
+                    .within(10)
+                    .where(obj -> {
+                        String name = obj.getName();
+                        return name != null && !name.equals("null");
+                    })
+                    .nearest();
+            return nearest != null ? nearest.getName() : "none";
+        });
 
         log.info("[StateMachineExample] Object scan: {} nearby, nearest='{}'",
                 nearbyObjectCount, nearestObjectName);

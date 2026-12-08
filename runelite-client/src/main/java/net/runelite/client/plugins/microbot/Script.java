@@ -43,6 +43,13 @@ public abstract class Script extends Global implements IScript {
     private final AtomicBoolean pauseWaitAnnounced = new AtomicBoolean();
     private volatile String announcedPauseWaitName;
 
+    /** A pass still running at a stop can write its status after shutdown reset it, and one that throws never resets it. */
+    private void clearStatusIfStopped() {
+        if (!isRunning()) {
+            ScriptPauseController.setStatusUnlessPaused("IDLE");
+        }
+    }
+
     private void announceStart() {
         if (ScriptPauseController.isPaused()) {
             announcePauseWait();
@@ -61,7 +68,7 @@ public abstract class Script extends Global implements IScript {
             announcedPauseWaitName = name;
             String message = name + " is waiting: scripts are paused. Click the amber play button next to the Enable/Disable Input button to resume.";
             Microbot.log(message, Level.WARN);
-            Microbot.status = ScriptPauseController.PAUSED_STATUS;
+            ScriptPauseController.showPausedStatus();
             ClientThread clientThread = Microbot.getClientThread();
             if (clientThread != null) {
                 clientThread.invokeLater(() -> {
@@ -141,7 +148,7 @@ public abstract class Script extends Global implements IScript {
                 t.setDaemon(true);
                 return t;
             }
-        }, this::announceStart));
+        }, this::announceStart, this::clearStatusIfStopped));
     protected ScheduledFuture<?> scheduledFuture;
     protected ScheduledFuture<?> mainScheduledFuture;
     private final Object lifecycleLock = new Object();
@@ -207,6 +214,8 @@ public abstract class Script extends Global implements IScript {
             CantReachTargetRecovery.reset();
             Rs2Walker.disableTeleports = false;
             Microbot.getSpecialAttackConfigs().reset();
+            // Nothing else clears this: without it a stopped script's last action stays up as what the client is doing.
+            ScriptPauseController.setStatusUnlessPaused("IDLE");
         }
         if (scheduledFuture != null && !scheduledFuture.isDone()) {
             scheduledFuture.cancel(true);

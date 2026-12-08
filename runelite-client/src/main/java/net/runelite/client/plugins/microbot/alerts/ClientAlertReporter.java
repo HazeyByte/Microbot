@@ -8,6 +8,7 @@ import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -76,6 +77,11 @@ public class ClientAlertReporter
 	private volatile long logoutRequestedAt;
 	private volatile boolean awaitingRelog;
 	private final Set<String> reportedBans = ConcurrentHashMap.newKeySet();
+	/** Separate from reportedBans: a cloud retry must not add the same ban to the local list again. */
+	private final Set<String> locallyKeptBans = ConcurrentHashMap.newKeySet();
+	static final int MAX_LOCAL_ALERTS = 20;
+	/** The latest alerts, newest last, for the launcher's Sessions view. Kept whether or not the client is linked to the cloud. */
+	private final Deque<Map<String, Object>> localAlerts = new ArrayDeque<>();
 
 	@Inject
 	ClientAlertReporter(MicrobotApi microbotApi, ClientLinkToken clientLinkToken, ClientSessionManager clientSessionManager,
@@ -145,7 +151,7 @@ public class ClientAlertReporter
 	public void onPluginChanged(PluginChanged event)
 	{
 		Plugin plugin = event.getPlugin();
-		if (!isScript(plugin) || !isActive())
+		if (!isScript(plugin) || shuttingDown)
 		{
 			return;
 		}
@@ -184,12 +190,13 @@ public class ClientAlertReporter
 		else if (next == GameState.LOGGED_IN)
 		{
 			reportedBans.clear();
+			locallyKeptBans.clear();
 		}
 		if (isLogout(previous, next))
 		{
 			boolean intended = isIntendedLogout(logoutRequestedAt, System.currentTimeMillis());
 			logoutRequestedAt = 0;
-			if (isActive())
+			if (!shuttingDown)
 			{
 				awaitingRelog = true;
 				send(snapshot().type(AlertEvent.LOGGED_OUT).loggedIn(false).intended(intended).build());
@@ -209,7 +216,7 @@ public class ClientAlertReporter
 	@Subscribe
 	public void onActorDeath(ActorDeath event)
 	{
-		if (event.getActor() == null || event.getActor() != client.getLocalPlayer() || !isActive())
+		if (event.getActor() == null || event.getActor() != client.getLocalPlayer() || shuttingDown)
 		{
 			return;
 		}
@@ -218,7 +225,7 @@ public class ClientAlertReporter
 
 	void checkBanned()
 	{
-		if (!isActive()
+		if (shuttingDown
 			|| client.getGameState() != GameState.LOGIN_SCREEN
 			|| client.getLoginIndex() != BANNED_LOGIN_INDEX)
 		{
@@ -229,7 +236,7 @@ public class ClientAlertReporter
 		{
 			return;
 		}
-		if (deliver(snapshot().type(AlertEvent.BANNED).loggedIn(false).build()))
+		if (deliver(snapshot().type(AlertEvent.BANNED).loggedIn(false).build(), locallyKeptBans.add(username)))
 		{
 			reportedBans.add(username);
 		}
@@ -299,23 +306,65 @@ public class ClientAlertReporter
 
 	private boolean deliver(AlertEvent event)
 	{
+		return deliver(event, true);
+	}
+
+	private boolean deliver(AlertEvent event, boolean keepLocally)
+	{
 		if (shuttingDown)
 		{
 			return false;
 		}
+		if (keepLocally)
+		{
+			keepLocal(event, System.currentTimeMillis());
+		}
 		Optional<String> token = clientLinkToken.get();
 		if (token.isEmpty())
 		{
-			return false;
+			return true;
 		}
 		UUID sessionId = reportingSession();
 		if (sessionId == null)
 		{
-			return false;
+			return false; // linked but no session yet: a ban check retries on the next heartbeat, as before
 		}
 		String value = token.get();
 		microbotApi.sendAlertEvent(value, event.toJson(sessionId), () -> onRejected(value));
 		return true;
+	}
+
+	/** The latest alerts, oldest first: died, banned, script errors and stops, logouts. */
+	public List<Map<String, Object>> recentAlerts()
+	{
+		synchronized (localAlerts)
+		{
+			return new ArrayList<>(localAlerts);
+		}
+	}
+
+	void keepLocal(AlertEvent event, long at)
+	{
+		String type = event.getType();
+		if (AlertEvent.HEARTBEAT.equals(type) || AlertEvent.SCRIPT_STARTED.equals(type))
+		{
+			return;
+		}
+		Map<String, Object> alert = new LinkedHashMap<>();
+		alert.put("type", type);
+		alert.put("at", at);
+		alert.put("plugin", AlertEvent.truncate(event.getPlugin(), AlertEvent.MAX_PLUGIN_CHARS));
+		alert.put("reason", event.getReason());
+		alert.put("message", AlertEvent.truncate(event.getMessage(), AlertEvent.MAX_MESSAGE_CHARS));
+		alert.put("intended", AlertEvent.LOGGED_OUT.equals(type) && event.isIntended());
+		synchronized (localAlerts)
+		{
+			localAlerts.addLast(alert);
+			while (localAlerts.size() > MAX_LOCAL_ALERTS)
+			{
+				localAlerts.removeFirst();
+			}
+		}
 	}
 
 	private UUID reportingSession()

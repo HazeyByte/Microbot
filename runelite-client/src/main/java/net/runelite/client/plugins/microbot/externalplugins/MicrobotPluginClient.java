@@ -32,6 +32,8 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonSyntaxException;
 import lombok.extern.slf4j.Slf4j;
+import okhttp3.Call;
+import okhttp3.Callback;
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -49,6 +51,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 @Slf4j
 public class MicrobotPluginClient
@@ -163,6 +166,58 @@ public class MicrobotPluginClient
     /**
      * Fetches the list of published versions for the given plugin from GitHub releases.
      */
+    private Request releasesRequest()
+    {
+        HttpUrl releasesUrl = MICROBOT_PLUGIN_RELEASES_API_URL.newBuilder()
+            .addQueryParameter("per_page", "100")
+            .build();
+
+        return withGithubHeaders(new Request.Builder()
+            .url(releasesUrl)
+            .header("Cache-Control", "no-cache"))
+            .build();
+    }
+
+    /**
+     * Fetches the releases on OkHttp's dispatcher instead of the calling thread. The response is ~26 MB,
+     * which held up client startup for several seconds when fetched synchronously.
+     */
+    public void fetchAllReleasesAsync(Consumer<JsonArray> onReleases)
+    {
+        if (MICROBOT_PLUGIN_RELEASES_API_URL == null)
+        {
+            return;
+        }
+
+        okHttpClient.newCall(releasesRequest()).enqueue(new Callback()
+        {
+            @Override
+            public void onFailure(Call call, IOException e)
+            {
+                log.warn("Failed to fetch GitHub releases: {}", e.getMessage());
+            }
+
+            @Override
+            public void onResponse(Call call, Response res)
+            {
+                try (res)
+                {
+                    if (res.body() == null || res.code() != 200)
+                    {
+                        log.warn("Failed to fetch GitHub releases: HTTP {}", res.code());
+                        return;
+                    }
+                    JsonArray releases = gson.fromJson(res.body().string(), JsonArray.class);
+                    onReleases.accept(releases != null ? releases : new JsonArray());
+                }
+                catch (IOException | JsonSyntaxException e)
+                {
+                    log.warn("Failed to read GitHub releases: {}", e.getMessage());
+                }
+            }
+        });
+    }
+
     public JsonArray fetchAllReleases() throws IOException
     {
         if (MICROBOT_PLUGIN_RELEASES_API_URL == null)
@@ -170,14 +225,7 @@ public class MicrobotPluginClient
             return new JsonArray();
         }
 
-        HttpUrl releasesUrl = MICROBOT_PLUGIN_RELEASES_API_URL.newBuilder()
-            .addQueryParameter("per_page", "100")
-            .build();
-
-        Request request = withGithubHeaders(new Request.Builder()
-            .url(releasesUrl)
-            .header("Cache-Control", "no-cache"))
-            .build();
+        Request request = releasesRequest();
 
         try (Response res = okHttpClient.newCall(request).execute())
         {

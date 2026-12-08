@@ -140,6 +140,7 @@ public class StartupRecoveryTest
 	public void declinedPromptStartsNormally()
 	{
 		start(false, true, false);
+		last.onPluginStarted("GotrPlugin", "1.4.2");
 		assertEquals(StartupRecovery.Mode.NORMAL, start(false, true, false));
 		assertEquals(1, prompts.size());
 	}
@@ -148,6 +149,7 @@ public class StartupRecoveryTest
 	public void uncleanSafeModeSessionDoesNotPromptAgain()
 	{
 		start(false, true, true);
+		last.onPluginStarted("GotrPlugin", "1.4.2");
 		assertEquals(StartupRecovery.Mode.PROMPTED, start(false, true, true));
 		assertEquals(StartupRecovery.Mode.NORMAL, start(false, true, true));
 		assertEquals(1, prompts.size());
@@ -287,13 +289,15 @@ public class StartupRecoveryTest
 	}
 
 	@Test
-	public void stoppedPluginIsNotReportedAsRunning()
+	public void uncleanExitWithNothingRecordedOrRunningIsLoggedNotPrompted()
 	{
 		start(false, true, false);
 		last.onPluginStarted("GotrPlugin", "1.4.2");
 		last.onPluginStopped("GotrPlugin");
-		start(false, true, false);
-		assertEquals("External plugins running: none recorded", prompts.get(0).get(1));
+		assertEquals(StartupRecovery.Mode.NORMAL, start(false, true, false));
+		assertTrue(prompts.isEmpty());
+		assertTrue(last.getPreviousSession().get(0).startsWith("Cause unknown"));
+		assertEquals("External plugins running: none recorded", last.getPreviousSession().get(1));
 	}
 
 	@Test
@@ -324,6 +328,7 @@ public class StartupRecoveryTest
 	public void disableWithoutSuspectsStartsNormallyWithoutDisables()
 	{
 		start(false, true, false);
+		last.onPluginStarted("GotrPlugin", "1.4.2");
 		StartupRecovery.Mode mode = start(false, true, StartupRecovery.Choice.DISABLE_SUSPECTS);
 		assertEquals(StartupRecovery.Mode.NORMAL, mode);
 		assertTrue(suspectPrompts.get(0).isEmpty());
@@ -390,6 +395,7 @@ public class StartupRecoveryTest
 	public void reusedPidOfDeadClientIsNotTreatedAsRunning() throws Exception
 	{
 		start(false, true, false);
+		last.onPluginStarted("GotrPlugin", "1.4.2");
 		long pid = pids.get();
 		alive.add(pid);
 		Path old = directory.resolve(StartupRecovery.SESSION_PREFIX + pid + StartupRecovery.SESSION_SUFFIX);

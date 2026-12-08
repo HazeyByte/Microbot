@@ -146,6 +146,51 @@ Clicks a widget. Returns diagnostic info on failure.
 
 Response includes `reason` field when `clicked` is `false`.
 
+### Client mode and status
+
+#### GET /client
+
+Everything a client manager needs to show for this client in one call, whether or not the game is being drawn:
+`mode` (`NORMAL`, `MINIMISED`, `HEADLESS`), `previewIntervalMs`, `previewFrames`, `profile`, `loggedIn`, `gameState`,
+`world`, `player`, `status` (the script's own status text), `scriptsPaused`, `plugins` (running Microbot plugins),
+`scripts` (loop heartbeats), `instance` (pid, version, uptime) and `health` (`lastGameTickAgeMs`, `healthy`).
+`healthy` is false when the client is logged in and has not had a game tick for 5 seconds.
+
+#### POST /client/mode
+
+Body: `{"mode": "minimised"}`. Normal draws the game. Minimised keeps the window and shows an account
+overview in place of the game. Headless also hides the window. Scripts, plugins and game ticks run the same in all three.
+The same setting is in Microbot settings under "Client mode", and `--client-mode=headless` sets it at launch.
+
+Add `"focus": true` to bring the client window to the front.
+
+#### POST /client/pause and POST /client/stop
+
+`/client/pause` takes `{"paused": true}` or `{"paused": false}`. `/client/stop` stops every Microbot plugin the user is
+running and returns `stopped` and `stillRunning`. A client started by the launcher with the Agent Server plugin off
+serves only `/client` (with these controls) and `/screenshot`.
+
+`GET /screenshot` works in every mode: when the game is not being drawn it makes the client draw one real frame
+(at most one per `previewIntervalMs`). Add `?width=320` for a thumbnail.
+
+#### Plugin queue, login, stop one plugin, close (on `/client`)
+
+These are on the always-on `/client` server, so they work with the Agent Server plugin off too.
+
+| Route | Body | Answer |
+|---|---|---|
+| `GET /client/queue` | – | `{queue: {state, runId, recipeName, stepIndex, stepCount, kind, label, phase, rolledMinutes, goals:[{label,current,target,percent,live}], etaMs, holdReason, failure, failureOutcome}}`. `state` is `IDLE`, `RUNNING`, `HOLDING` (paused or you're playing), `FAILED` or `DONE`. |
+| `POST /client/queue` | `{recipe}` | 200 `{runId}`; 400 `{problems:[...]}` when the recipe is invalid; 409 when a queue is already running. |
+| `POST /client/queue/control` | `{action: pause\|resume\|skip\|extend\|stop, minutes?}` | `pause` is the same pause as the amber button. `resume` only clears a pause the queue set. `extend` adds `minutes` (1–240, default 30) to the current time goal or break. |
+| `PUT /client/queue/steps` | `{fromIndex, steps}` | Replaces every step from `fromIndex` on; only steps after the current one can change. |
+| `POST /client/login` | `{world?, timeout?}` | Same as `POST /login` with `wait` (logged in, player loaded, welcome screen gone), with `outcome`/`retryable`. |
+| `POST /client/scripts/stop` | `{id}` | Stops one plugin (`id` is its class name); 404 when it isn't running. |
+| `POST /client/quit` | – | 202, then logs out (after combat, max 20 s) and closes the client normally. 409 while you're using the mouse or keyboard. |
+
+A recipe is `{name, steps:[...], whenFinished:{kind: LOG_OUT|STAY_IN|FALLBACK_PLUGIN|CLOSE_CLIENT, fallbackClassName?}, freshRandomEachRun}`. Each step has a `kind` of `PLUGIN` (`className`, `config?`, `goals`), `LOGIN` (`world`: `PROFILE|RANDOM_MEMBERS|RANDOM_F2P|SPECIFIC`, `worldId?`), `LOGOUT` (`waitOutOfCombat`), `BREAK` (`minMinutes`, `maxMinutes`, `offline`), `HOP` (`world`, `worldId?`) or `REPEAT` (`fromStep`, `times`). Goals: `SKILL_LEVEL` (`skill`, `level`), `XP_GAINED` (`skill`, `xp`), `ITEM_COUNT` (`itemId`, `count`, `where`: `INVENTORY|BANK|BOTH`), `TIME` (`minMinutes`, `maxMinutes`), and whichever is met first ends the step. A bank goal only counts once the bank has been opened since this login.
+
+The queue never acts while scripts are paused or you're using the mouse or keyboard. It saves its place to `~/.runelite/microbot-queue/<profile>.json` before every action, and a client started with `MICROBOT_QUEUE_RESUME=<runId>` carries on from there. `GET /client` includes a `queue` summary.
+
 ### Game State
 
 #### GET /state
@@ -428,6 +473,9 @@ Body: `{"x": 3100, "y": 3500, "plane": 0, "wait": false, "timeout": 30}`
 | `plane` | `0` | Destination plane |
 | `wait` | `false` | If `true`, blocks until the walk arrives or `timeout` elapses. If `false`, returns immediately after kicking the walk off on a background thread. |
 | `timeout` | `30` (max `600`) | Seconds to wait when `wait=true` |
+| `distance` | `0` (max `20`) | How close to the destination counts as arrived, in tiles |
+
+A blocking walk that fails adds `"reason"`: the walker's explanation when `state` is `UNREACHABLE`, otherwise why it gave up (for example `not-logged-in`, or `cancel:<where>` when something else cleared the route).
 
 Walking is non-blocking by default — long routes used to exceed the CLI's curl timeout and produce broken-pipe errors. Poll `/state` to check the player's position, or pass `--wait` to block.
 
@@ -704,7 +752,7 @@ When the client is on the login screen, the response includes `loginIndex` and `
 
 #### POST /login
 
-Triggers a login using the active profile. **Blocks by default** until the login succeeds or fails, returning a definitive result.
+Triggers a login using the active profile. **Blocks by default** until the account is ready to play (logged in, past the welcome screen, and steady for 3 s) or the login has a definite answer. With `wait` (the default), an already logged-in client is still checked: while the request waits, it clicks the welcome screen's "Click here to play" itself (not while scripts are paused or the mouse/keyboard is in use), unless a running script has a fresh heartbeat, in which case that script clears it.
 
 **Request body parameters:**
 
@@ -740,53 +788,58 @@ curl -X POST -H 'Content-Type: application/json' \
 ```json
 {
   "success": true,
-  "message": "Login successful",
-  "currentWorld": 360
+  "message": "Logged in",
+  "outcome": "READY",
+  "retryable": false,
+  "currentWorld": 360,
+  "elapsedMs": 8400
 }
 ```
 
-**Failure responses:**
+**Failure response:**
 
 ```json
 {
   "success": false,
-  "message": "Login failed: Non-member account cannot login to members world",
+  "message": "members world",
+  "outcome": "MEMBERS_WORLD",
+  "retryable": true,
   "currentWorld": 360,
+  "elapsedMs": 4200,
   "loginIndex": 34,
   "loginError": "Non-member account cannot login to members world"
 }
 ```
 
-```json
-{
-  "success": false,
-  "message": "Login timed out after 30s",
-  "currentWorld": 360
-}
-```
+Branch on `outcome`, not on `message`. Every waited reply carries `success`, `message`, `outcome`, `retryable`, `currentWorld` and `elapsedMs`, whatever its status code. `retryable` says whether trying again can help. `loginIndex` and `loginError` are present when the login screen index is known.
 
-| Status | Meaning |
-|--------|---------|
-| 200 | Login successful (or already logged in) |
-| 400 | Login rejected (no profile, not on login screen) |
-| 401 | Login failed (auth failure, banned, non-member, or timeout), or automatic logins are stopped for this profile |
-| 409 | Login attempt already in progress, scripts are paused / the mouse or keyboard is in use, or the active profile changed while the request waited (before the login completed); select the intended profile and retry |
-| 500 | Internal error (LoginManager not available) |
+| Status | Outcomes |
+|--------|----------|
+| 200 | `READY` |
+| 401 | `TIMED_OUT`, `SESSION_EXPIRED`, `BAD_CREDENTIALS`, `AUTHENTICATOR_REQUIRED`, `BANNED`, `MEMBERS_WORLD`, `DISCONNECTED` |
+| 409 | `BUSY`, `PAUSED`, `WRONG_WORLD`; also `ERROR` with the message `"The active profile changed while the login was waiting"` when the active profile changed while the request waited (before the login completed): select the intended profile and retry |
+| 400 | `WORLD_NOT_ALLOWED`, `NO_PROFILE` |
+| 429 | `LOCKED_OUT` (with `loginCooldownMs`) |
+| 500 | `ERROR` (message `"Login failed - see the client log"` when an exception was thrown) |
 
-The response always includes `success` (boolean) and `message` (string). On auth-related failures, `loginIndex` and `loginError` identify the specific issue so the caller can decide whether to retry with a different world or abort.
+**World refusal:** while the world list has not loaded yet, a request naming a `world` answers 500 `ERROR` (retryable). Once it has loaded, a `world` that is not in the world list, or a members world for an account last seen as free-to-play, is refused with 400 `WORLD_NOT_ALLOWED` before anything is clicked. An account whose membership was never recorded may try a members world; if the game answers that it is a members world (`MEMBERS_WORLD`), the profile is recorded as free-to-play, so the next members-world request is refused up front.
 
-**Paused or stopped:** while the user has paused scripts or is using the mouse or keyboard, `POST /login` answers 409 without touching the client; try again when they are free. After a login failure only a person can fix (expired session, wrong password, authenticator, ban), automatic logins stop for that profile and `POST /login` answers 401 with `"outcome"` (e.g. `"BAD_CREDENTIALS"`) until the account is fixed and Load profile is pressed in the Microbot profile panel.
+**`wait: false` is unchanged:** it submits once and answers at once: 200 `"Login initiated (not waiting for result)"` or `"Already logged in"`, 409 for a login already in progress, paused scripts or held input, or a changed profile, 401 for a stopped profile, 429 during the login cooldown, 400 when the login was rejected. It carries no `outcome` except on the 401.
+
+**Paused or stopped:** while the user has paused scripts or is using the mouse or keyboard, a waiting `POST /login` presses nothing and answers 409 `PAUSED` if they stayed busy until the timeout; `wait: false` answers 409 at once. After a login failure only a person can fix (expired session, wrong password, authenticator, ban), automatic logins stop for that profile and `POST /login` answers 401 with `"outcome"` (e.g. `"BAD_CREDENTIALS"`) until the account is fixed and Load profile is pressed in the Microbot profile panel.
+
+**AutoLogin hold:** a waiting `POST /login` that starts logged out asks AutoLogin to stand aside while it works. If the login fails, AutoLogin stays off until a manual login, the next script start, or an AutoLogin restart (the plugin queue starts a plugin next, which lifts it).
 
 **Auto-dismiss on retry:** When a login fails (e.g., non-member on members world), the game shows an error dialog that blocks further attempts. On the next `POST /login` call, `LoginManager` automatically dismisses the error dialog before submitting the new credentials — no manual intervention needed. This means you can immediately retry with a different world:
 
 ```bash
 # First attempt — fails with loginIndex 34
 curl -X POST -d '{"world":461,"timeout":30}' http://127.0.0.1:8081/login
-# → {"success":false,"loginIndex":34,"loginError":"Non-member account..."}
+# → 401 {"success":false,"outcome":"MEMBERS_WORLD","loginIndex":34,"loginError":"Non-member account..."}
 
 # Retry — error dialog dismissed automatically, logs into F2P world
 curl -X POST -d '{"world":383,"timeout":30}' http://127.0.0.1:8081/login
-# → {"success":true,"message":"Login successful","currentWorld":383}
+# → {"success":true,"message":"Logged in","outcome":"READY","currentWorld":383,...}
 ```
 
 ### Profiles

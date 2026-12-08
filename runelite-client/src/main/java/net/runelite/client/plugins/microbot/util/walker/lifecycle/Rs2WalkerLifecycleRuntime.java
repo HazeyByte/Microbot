@@ -143,7 +143,7 @@ public final class Rs2WalkerLifecycleRuntime {
             return false;
         }
         WorldPoint refreshTarget = ends != null && !ends.isEmpty() ? ends.iterator().next() : null;
-        int reachedDistance = Rs2Walker.config != null ? Rs2Walker.config.reachedDistance() : 10;
+        int reachedDistance = Rs2Walker.config != null ? Math.max(0, Rs2Walker.config.reachedDistance()) : 10;
         return Rs2PathApi.restartActiveRoute(
                 Rs2RouteRequest.toAny(start, ends)
                         .withRefreshTarget(refreshTarget)

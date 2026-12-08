@@ -73,6 +73,8 @@ public final class DoorAttemptLedger {
     private final Map<String, long[]> crossFailuresByEdgeKey = new ConcurrentHashMap<>();
     private final Map<WorldPoint, Long> stationaryDoorOpenedAtByTile = new ConcurrentHashMap<>();
     private final Set<WorldPoint> blacklistedDoorTiles = ConcurrentHashMap.newKeySet();
+    private final java.util.Set<java.util.List<WorldPoint>> struckOutEdges =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final java.util.concurrent.ConcurrentLinkedQueue<WorldPoint[]> walkScopedBlocks =
             new java.util.concurrent.ConcurrentLinkedQueue<>();
     private volatile Attempt latest;
@@ -190,8 +192,23 @@ public final class DoorAttemptLedger {
         walkScopedBlocks.add(new WorldPoint[]{fromWp, toWp});
     }
 
+    /** A refused door edge, both directions, for this walk: the door claim must not click it again. */
+    public void recordStrikeOut(WorldPoint fromWp, WorldPoint toWp) {
+        struckOutEdges.add(java.util.List.of(fromWp, toWp));
+        struckOutEdges.add(java.util.List.of(toWp, fromWp));
+    }
+
+    public boolean hasStrikeOuts() {
+        return !struckOutEdges.isEmpty();
+    }
+
+    public boolean isStruckOut(WorldPoint fromWp, WorldPoint toWp) {
+        return fromWp != null && toWp != null && struckOutEdges.contains(java.util.List.of(fromWp, toWp));
+    }
+
     /** Returns and forgets every walk-scoped block — called once at walk session start. */
     public java.util.List<WorldPoint[]> drainWalkScopedBlocks() {
+        struckOutEdges.clear();
         java.util.List<WorldPoint[]> drained = new java.util.ArrayList<>();
         WorldPoint[] edge;
         while ((edge = walkScopedBlocks.poll()) != null) {

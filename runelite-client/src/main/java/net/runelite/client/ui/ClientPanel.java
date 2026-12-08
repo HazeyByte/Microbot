@@ -37,6 +37,8 @@ final class ClientPanel extends JPanel
 	private static final Dimension GAME_SIZE = new Dimension(Constants.GAME_FIXED_SIZE);
 
 	private final JPanel consoleContainer = new JPanel(new BorderLayout());
+	private Component game;
+	private Component gameCover;
 
 	public ClientPanel(@Nullable Component client)
 	{
@@ -55,6 +57,38 @@ final class ClientPanel extends JPanel
 		}
 
 		add(client, BorderLayout.CENTER);
+		game = client;
+	}
+
+	/**
+	 * Lays a component over the game, or removes it for null. The game stays visible and laid out exactly as
+	 * before: hiding it shifted where the client thinks canvas clicks land (walk clicks went one tile off).
+	 */
+	void setGameCover(@Nullable Component cover)
+	{
+		if (gameCover != null)
+		{
+			remove(gameCover);
+		}
+		gameCover = cover;
+		if (cover != null && game != null)
+		{
+			add(cover, 0); // in front of the game
+			// adding took the layout's centre slot; give it back to the game, the cover is placed in doLayout
+			((BorderLayout) getLayout()).addLayoutComponent(game, BorderLayout.CENTER);
+		}
+		revalidate();
+		repaint();
+	}
+
+	@Override
+	public void doLayout()
+	{
+		super.doLayout();
+		if (gameCover != null && game != null)
+		{
+			gameCover.setBounds(game.getBounds());
+		}
 	}
 
 	void setConsole(Component console)

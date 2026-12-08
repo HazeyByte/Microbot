@@ -1599,7 +1599,7 @@ final class Rs2WalkerTransports {
                 || transportType == TransportType.BOAT;
     }
 
-    private static boolean selectTerminalTravelDialogueDestination(
+    static boolean selectTerminalTravelDialogueDestination(
             Transport transport, Rs2TerminalTravelMode mode,
             List<WorldPoint> path, int destinationIndex) {
         if (mode == Rs2TerminalTravelMode.DIRECT) {
@@ -1636,6 +1636,19 @@ final class Rs2WalkerTransports {
             WebWalkLog.spInfo("terminal travel landed without destination dialogue name={} dest={}",
                     transport.getName(), transport.getDisplayInfo());
             return true;
+        }
+        // Rowboats: exactly one option must carry the label, and nothing else is tried. A locked destination
+        // is missing from the menu, and the openers below match "travel" in "Row to the barge and travel to
+        // the Digsite", which rowed the player off the island instead (review 2026-11-11).
+        if (TransportExecutionRegistry.isRowboat(transport)) {
+            List<String> optionTexts = dialogueOptionTexts();
+            int index = TransportExecutionRegistry.uniqueOptionIndex(optionTexts, transport.getDisplayInfo());
+            if (index < 0) {
+                WebWalkLog.spWarn("rowboat destination not a single option (locked or unknown) dest={} options={}",
+                        transport.getDisplayInfo(), optionTexts);
+                return false;
+            }
+            return Rs2Dialogue.keyPressForDialogueOption(index + 1);
         }
         if (Rs2Dialogue.clickOption(transport.getDisplayInfo())) {
             return true;
@@ -3870,5 +3883,20 @@ final class Rs2WalkerTransports {
             default:
                 return -1;
         }
+    }
+
+    // At the end of the file and lambda-free: the client-thread guardrail baseline keys on lambda numbering.
+    /** The open menu's option texts, read in one client-thread hop. */
+    static List<String> dialogueOptionTexts() {
+        return Microbot.getClientThread().runOnClientThreadOptional(Rs2WalkerTransports::readDialogueOptionTexts)
+                .orElse(Collections.emptyList());
+    }
+
+    private static List<String> readDialogueOptionTexts() {
+        List<String> texts = new ArrayList<>();
+        for (Widget option : Rs2Dialogue.getDialogueOptions()) {
+            texts.add(option.getText());
+        }
+        return texts;
     }
 }

@@ -61,6 +61,8 @@ import net.runelite.client.plugins.microbot.api.tileitem.Rs2TileItemCache;
 import net.runelite.client.plugins.microbot.api.tileobject.Rs2TileObjectCache;
 import net.runelite.client.plugins.microbot.util.security.HopBudget;
 import net.runelite.client.plugins.microbot.util.security.LoginManager;
+import net.runelite.client.plugins.microbot.util.security.ProfileWorld;
+import net.runelite.client.config.ConfigProfile;
 import net.runelite.client.plugins.microbot.util.widget.Rs2Widget;
 import net.runelite.client.ui.overlay.infobox.InfoBoxManager;
 import net.runelite.client.ui.overlay.tooltip.TooltipManager;
@@ -388,6 +390,11 @@ public class Microbot {
         if (Microbot.getClient().getWorld() != worldNumber) {
             if (isNonMembersHopRefused(worldNumber)) {
                 log.error("Can't hop to non-members world {} from a members-only area", worldNumber);
+                return false;
+            }
+            ConfigProfile hopProfile = getConfigManager() != null ? getConfigManager().getProfile() : null;
+            if (!ProfileWorld.hopAllowed(ProfileWorld.membership(hopProfile, System.currentTimeMillis()), LoginManager.isMemberWorld(worldNumber))) {
+                log.error("Can't hop to members world {}: this account is free-to-play", worldNumber);
                 return false;
             }
             String blocker = Microbot.getClientThread().runOnClientThreadOptional(Microbot::hopBlocker).orElse(null);

@@ -19,10 +19,14 @@ import net.runelite.client.plugins.microbot.util.bank.Rs2Bank;
 import net.runelite.client.plugins.microbot.util.equipment.Rs2Equipment;
 import net.runelite.client.plugins.microbot.util.inventory.Rs2Inventory;
 import net.runelite.client.plugins.microbot.util.inventory.Rs2ItemModel;
+import net.runelite.client.plugins.microbot.util.inventory.Rs2RunePouch;
+import net.runelite.client.plugins.microbot.util.inventory.RunePouchType;
 import net.runelite.client.plugins.microbot.util.magic.Rs2Magic;
 import net.runelite.client.plugins.microbot.util.magic.Rs2Spells;
 import net.runelite.client.plugins.microbot.util.magic.RuneFilter;
 import net.runelite.client.plugins.microbot.util.magic.Runes;
+import net.runelite.client.plugins.microbot.util.magic.Rs2Staff;
+import net.runelite.client.plugins.microbot.util.magic.Rs2Tome;
 import net.runelite.client.plugins.microbot.util.player.Rs2Player;
 import net.runelite.client.plugins.microbot.util.leaguetransport.Rs2LeaguesTransport;
 import net.runelite.client.plugins.microbot.util.poh.PohPresence;
@@ -149,6 +153,14 @@ public class PathfinderConfig {
      */
     private volatile int lastComputedInvFingerprint;
     private volatile int previousRefreshInvFingerprint;
+    /** Held items as of the start of the most recent refresh; stamped on each new route. */
+    private volatile ItemStamp lastItemStamp = ItemStamp.EMPTY;
+    /**
+     * The stamp of the refresh this thread ran last. Two refreshes skip the pathfinder mutex (map
+     * click, login), so a route built right after its own refresh takes that refresh's stamp, never a
+     * newer one another thread wrote meanwhile.
+     */
+    private final ThreadLocal<ItemStamp> threadItemStamp = new ThreadLocal<>();
     /** Which verification component moved on the most recent verify-miss; see the miss log. */
     private volatile String lastVerifyMissDetail = "";
     static final int SPELL_REJECTION_LOG_RADIUS = 64;
@@ -241,6 +253,8 @@ public class PathfinderConfig {
      */
     private volatile Set<Integer> transportRelevantItemIds = null;
     private volatile boolean transportRelevantItemIdsInitialized;
+    /** See {@link #interchangeableItemIds}; built alongside {@link #transportRelevantItemIds}. */
+    private volatile Map<Integer, Integer> transportItemAlternatives = Collections.emptyMap();
 
     /**
      * The item ids usability depends on that are NOT declared on any transport row: the fairy-ring
@@ -504,6 +518,11 @@ public class PathfinderConfig {
         // the cache-key phase, and the verify/capture block after filtering. Each now has a timer,
         // carried on both the stage log and the slow log, so the next slow login names its stage.
         long entryStart = System.currentTimeMillis();
+        // Before any item-dependent decision (fairy-ring staff, cache key): the route stamp comes from
+        // this one snapshot, so an item landing mid-refresh leaves the stamp older than the transports
+        // (one extra replan), never newer (a stale route trusted as current).
+        final boolean stampWithBankItems = useBankItems;
+        final int[] heldAtStart = rawHeldItemIds(stampWithBankItems);
         useFairyRings = ShortestPathPlugin.override("useFairyRings", config.useFairyRings())
                 && !QuestState.NOT_STARTED.equals(Rs2Player.getQuestState(Quest.FAIRYTALE_II__CURE_A_QUEEN))
                 && (Rs2Inventory.contains(ItemID.DRAMEN_STAFF, ItemID.LUNAR_MOONCLAN_LIMINAL_STAFF)
@@ -528,6 +547,8 @@ public class PathfinderConfig {
             bootstrapMergedList = createMergedList();
             bootstrapMergeTime = System.currentTimeMillis() - bootstrapStart;
             transportRelevantItemIds = collectTransportRelevantItemState(bootstrapMergedList);
+            transportItemAlternatives = interchangeableItemIds(
+                    collectItemRequirementGroups(bootstrapMergedList), standaloneItemIds());
             transportRelevantItemIdsInitialized = true;
         }
         long bootstrapTime = System.currentTimeMillis() - bootstrapStart;
@@ -536,6 +557,8 @@ public class PathfinderConfig {
         final Rs2LeaguesTransport.LeaguesContext leaguesCtx = Rs2LeaguesTransport.leaguesContext();
         lastKeyLeaguesMs = System.currentTimeMillis() - keyStart;
         int refreshCacheKeyHash = computeTransportRefreshCacheKeyHash(target, leaguesCtx, inCombat);
+        publishItemStamp(new ItemStamp(canonicalItemIds(heldAtStart, transportRelevantItemIds, transportItemAlternatives),
+                stampWithBankItems));
         long keyTime = System.currentTimeMillis() - keyStart;
 
         TransportRefreshSnapshot snap = transportRefreshSnapshots.get(refreshCacheKeyHash);
@@ -662,9 +685,15 @@ public class PathfinderConfig {
                     transportRelevantItemIds, discoveredIds);
             if (expandedIds != transportRelevantItemIds) {
                 transportRelevantItemIds = expandedIds;
+                // Rebuilt, not merged: ids alike in the old catalog may not be alike in this one.
+                transportItemAlternatives = interchangeableItemIds(
+                        collectItemRequirementGroups(mergedList), standaloneItemIds());
                 // A catalog variant may introduce an item gate. Capture under the key that
                 // fingerprints the expanded set, so later item changes cannot reuse this pass.
                 refreshCacheKeyHash = computeTransportRefreshCacheKeyHash(target, leaguesCtx, inCombat);
+                // Re-derived from the same snapshot under the wider filter, not read again.
+                publishItemStamp(new ItemStamp(canonicalItemIds(heldAtStart, transportRelevantItemIds,
+                        transportItemAlternatives), stampWithBankItems));
             }
         }
 
@@ -834,33 +863,26 @@ public class PathfinderConfig {
         Arrays.stream(Runes.values())
                 .map(Runes::getItemId)
                 .forEach(relevantItemIds::add);
+        // Rs2Magic.getRunes counts an equipped elemental staff or tome as unlimited runes.
+        for (Rs2Staff staff : Rs2Staff.values()) {
+            relevantItemIds.add(staff.getItemID());
+        }
+        for (Rs2Tome tome : Rs2Tome.values()) {
+            relevantItemIds.add(tome.getItemID());
+        }
     }
 
     private Set<Integer> collectTransportRelevantItemState(Map<WorldPoint, Set<Transport>> mergedList) {
         Set<Integer> relevantItemIds = new HashSet<>();
         Set<String> relevantCurrencyNames = new HashSet<>();
+        for (Set<Integer> requirement : collectItemRequirementGroups(mergedList)) {
+            relevantItemIds.addAll(requirement);
+        }
         for (Set<Transport> transportsAtOrigin : mergedList.values()) {
             for (Transport transport : transportsAtOrigin) {
-                if (transport.getItemIdRequirements() != null) {
-                    transport.getItemIdRequirements().stream()
-                            .filter(Objects::nonNull)
-                            .forEach(relevantItemIds::addAll);
-                }
                 if (transport.getCurrencyAmount() > 0 && transport.getCurrencyName() != null
                         && !transport.getCurrencyName().isEmpty()) {
                     relevantCurrencyNames.add(transport.getCurrencyName());
-                }
-            }
-        }
-        for (List<Restriction> group : Arrays.asList(resourceRestrictions, customRestrictions)) {
-            if (group == null) {
-                continue;
-            }
-            for (Restriction restriction : group) {
-                if (restriction != null && restriction.getItemIdRequirements() != null) {
-                    restriction.getItemIdRequirements().stream()
-                            .filter(Objects::nonNull)
-                            .forEach(relevantItemIds::addAll);
                 }
             }
         }
@@ -878,12 +900,71 @@ public class PathfinderConfig {
         return Collections.unmodifiableSet(relevantItemIds);
     }
 
+    /** Every item requirement (an OR group of ids) of the transports and item restrictions. */
+    private List<Set<Integer>> collectItemRequirementGroups(Map<WorldPoint, Set<Transport>> mergedList) {
+        List<Set<Integer>> groups = new ArrayList<>();
+        for (Set<Transport> transportsAtOrigin : mergedList.values()) {
+            for (Transport transport : transportsAtOrigin) {
+                groups.addAll(transportItemRequirementGroups(transport));
+            }
+        }
+        for (List<Restriction> group : Arrays.asList(resourceRestrictions, customRestrictions)) {
+            if (group == null) {
+                continue;
+            }
+            for (Restriction restriction : group) {
+                if (restriction != null) {
+                    addNonNull(groups, restriction.getItemIdRequirements());
+                }
+            }
+        }
+        return groups;
+    }
+
+    private static void addNonNull(List<Set<Integer>> groups, Collection<Set<Integer>> requirements) {
+        if (requirements == null) {
+            return;
+        }
+        for (Set<Integer> requirement : requirements) {
+            if (requirement != null) {
+                groups.add(requirement);
+            }
+        }
+    }
+
     public boolean isBlockedTransportEdge(int originPacked, int destinationPacked) {
         return blockedTransportEdgesPacked.contains(transportEdgeKey(originPacked, destinationPacked));
     }
 
     public boolean isBlockedTransportStep(int originPacked, int destinationPacked) {
         return isBlockedTransportStep(originPacked, destinationPacked, blockedTransportEdgesPacked);
+    }
+
+    /**
+     * Which transport-relevant items this thread's most recent refresh saw held (any thread's, if this
+     * one never refreshed); see {@link ItemStamp}.
+     */
+    public ItemStamp getLastItemStamp() {
+        ItemStamp own = threadItemStamp.get();
+        return own != null ? own : lastItemStamp;
+    }
+
+    void publishItemStamp(ItemStamp stamp) {
+        threadItemStamp.set(stamp);
+        lastItemStamp = stamp;
+    }
+
+    /**
+     * {@link ItemStamp#getFingerprint} as of now, read with the bank setting the route was stamped
+     * with; it catches item changes no refresh has seen yet. Cheap while the item caches are warm, but
+     * an empty inventory cache waits on the client thread.
+     */
+    public int currentItemFingerprint(boolean withBankItems) {
+        return Arrays.hashCode(currentHeldItemIds(withBankItems));
+    }
+
+    public int[] currentHeldItemIds(boolean withBankItems) {
+        return canonicalItemIds(rawHeldItemIds(withBankItems), transportRelevantItemIds, transportItemAlternatives);
     }
 
     public boolean isLearnedBlockedTransport(int originPacked, int destinationPacked) {
@@ -2029,6 +2110,8 @@ public class PathfinderConfig {
     @Deprecated(since = "1.6.2 - Add Restrictions to restrictions.tsv", forRemoval = true)
     public void setRestrictedTiles(Restriction... restrictions) {
         this.customRestrictions = List.of(restrictions);
+        // Their item requirements feed the relevant ids and the charge map; rebuild both next refresh.
+        transportRelevantItemIdsInitialized = false;
     }
 
 
@@ -2452,6 +2535,158 @@ public class PathfinderConfig {
         return relevantItemIds == null || relevantItemIds.contains(itemId);
     }
 
+    /**
+     * Which transport-relevant items a route was planned with, ignoring counts and slots, and whether
+     * the bank was counted. One immutable object, so a reader never pairs one refresh's ids with
+     * another's flag. The stale-route check compares it: a withdrawn or used-up teleport item replans,
+     * a spent rune (while some remain) or a moved item does not.
+     *
+     * <p>shortcut: a count crossing a cost (coins for a charter, a second law rune) does not replan;
+     * the transport then fails at use and strikes out. Compare counts per item if that shows up live.</p>
+     */
+    public static final class ItemStamp {
+        public static final ItemStamp EMPTY = new ItemStamp(new int[0], false);
+        private final int[] ids;
+        private final boolean withBankItems;
+        private final int fingerprint;
+
+        /** @param sortedIds sorted, de-duplicated canonical ids (see {@link #canonicalItemIds}) */
+        public ItemStamp(int[] sortedIds, boolean withBankItems) {
+            this.ids = sortedIds.clone();
+            this.withBankItems = withBankItems;
+            // Sorted ids, not Set.hashCode(): that is the sum of the ids, so equal-sum swaps would collide.
+            this.fingerprint = Arrays.hashCode(this.ids);
+        }
+
+        public int getFingerprint() {
+            return fingerprint;
+        }
+
+        public boolean isWithBankItems() {
+            return withBankItems;
+        }
+
+        public boolean contains(int canonicalId) {
+            return Arrays.binarySearch(ids, canonicalId) >= 0;
+        }
+    }
+
+    /** The relevant held ids, charge variants folded together, sorted and de-duplicated. */
+    static int[] canonicalItemIds(int[] heldItemIds, Set<Integer> relevantItemIds,
+                                  Map<Integer, Integer> itemAlternatives) {
+        int[] ids = new int[heldItemIds.length];
+        int count = 0;
+        for (int id : heldItemIds) {
+            if (relevantItemIds == null || relevantItemIds.contains(id)) {
+                // A charge used (Ring of wealth (5) -> (4)) is the same transport, so not a new route.
+                ids[count++] = itemAlternatives.getOrDefault(id, id);
+            }
+        }
+        return Arrays.stream(ids, 0, count).distinct().sorted().toArray();
+    }
+
+    /**
+     * Every held item id, unfiltered: inventory, equipment, runes in a carried rune pouch, and the bank
+     * when asked. Reads the inventory once (the pouch check uses that same read).
+     */
+    static int[] rawHeldItemIds(boolean withBankItems) {
+        int[] inventory = Rs2Inventory.items().mapToInt(Rs2ItemModel::getId).toArray();
+        IntStream held = IntStream.concat(Arrays.stream(inventory), Rs2Equipment.all().mapToInt(Rs2ItemModel::getId));
+        held = IntStream.concat(held, pouchRunes(carriesRunePouch(inventory)).keySet().stream().mapToInt(Runes::getItemId));
+        if (withBankItems) {
+            held = IntStream.concat(held, Rs2Bank.getAll().mapToInt(Rs2ItemModel::getId));
+        }
+        return held.toArray();
+    }
+
+    private static boolean carriesRunePouch(int[] inventoryIds) {
+        for (int pouch : RunePouchType.getPouchIds()) {
+            for (int id : inventoryIds) {
+                if (id == pouch) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Runes in the rune pouch, which spell teleports count. The pouch varbits keep their values once
+     * the pouch is banked, so only a carried pouch counts (Rs2Magic.getRunes gates the same way). The
+     * slot list is written on the client thread; a read racing an update counts as empty this pass.
+     */
+    private static Map<Runes, Integer> pouchRunes(boolean carried) {
+        if (!carried) {
+            return Collections.emptyMap();
+        }
+        try {
+            return Rs2RunePouch.getRunes();
+        } catch (RuntimeException e) {
+            // fullUpdate() clears and refills the slots: a racing read sees a CME or a null slot (NPE).
+            return Collections.emptyMap();
+        }
+    }
+
+    /**
+     * Ids that stand for the same thing in every item requirement, mapped to the smallest of them:
+     * Ring of wealth (5) to (1) appear together in every Ring of wealth row, so using a charge is no
+     * new route. Ids are merged only when they sit in exactly the same requirement groups (with
+     * {@code {20, 30}} and {@code {30}}, holding 30 next to 20 unlocks more), and never when they also
+     * count on their own ({@code standalone}: runes, currency, staves).
+     */
+    static Map<Integer, Integer> interchangeableItemIds(Collection<Set<Integer>> groups, Set<Integer> standalone) {
+        List<Set<Integer>> distinctGroups = new ArrayList<>(new LinkedHashSet<>(groups));
+        Map<Integer, List<Integer>> membership = new HashMap<>();
+        for (int g = 0; g < distinctGroups.size(); g++) {
+            for (Integer id : distinctGroups.get(g)) {
+                if (id != null && !standalone.contains(id)) {
+                    membership.computeIfAbsent(id, PathfinderConfig::newGroupIndexList).add(g);
+                }
+            }
+        }
+        Map<List<Integer>, Integer> smallestBySignature = new HashMap<>();
+        for (Map.Entry<Integer, List<Integer>> entry : membership.entrySet()) {
+            smallestBySignature.merge(entry.getValue(), entry.getKey(), Math::min);
+        }
+        Map<Integer, Integer> canonical = new HashMap<>();
+        for (Map.Entry<Integer, List<Integer>> entry : membership.entrySet()) {
+            int smallest = smallestBySignature.get(entry.getValue());
+            if (smallest != entry.getKey()) {
+                canonical.put(entry.getKey(), smallest);
+            }
+        }
+        return Collections.unmodifiableMap(canonical);
+    }
+
+    private static List<Integer> newGroupIndexList(Integer ignored) {
+        return new ArrayList<>();
+    }
+
+    /**
+     * The OR groups of one transport's item requirements. Read from {@link Transport#getItemRequirements},
+     * not the compatibility view: a legacy "Item IDs" row keeps one single-id set per charge there.
+     */
+    static List<Set<Integer>> transportItemRequirementGroups(Transport transport) {
+        List<Set<Integer>> groups = new ArrayList<>();
+        if (transport.getItemRequirements() != null) {
+            for (TransportItemRequirement requirement : transport.getItemRequirements()) {
+                if (requirement != null) {
+                    groups.add(new LinkedHashSet<>(requirement.getAllItemIds()));
+                }
+            }
+        }
+        return groups;
+    }
+
+    /** Ids whose presence matters on its own, outside any OR group; see {@link #interchangeableItemIds}. */
+    private static Set<Integer> standaloneItemIds() {
+        Set<Integer> ids = new HashSet<>(HARDCODED_USABILITY_ITEM_IDS);
+        addSpellRuneItemIds(ids);
+        ids.add(ItemID.COINS);
+        ids.add(ItemID.ECTOTOKEN);
+        return ids;
+    }
+
     static Set<Integer> expandTransportRelevantItemState(Set<Integer> previous, Set<Integer> discovered) {
         // Null means an unknown currency forced the safe all-item fingerprint. Never narrow it
         // until explicit invalidation, even if another catalog variant has known currencies.
@@ -2507,6 +2742,12 @@ public class PathfinderConfig {
             h[0] = 31 * h[0] + item.getQuantity();
         });
         lastKeyEquipMs = System.currentTimeMillis() - t;
+        // Pouch runes decide spell teleports too; without them a pouch change hit the old snapshot.
+        for (Map.Entry<Runes, Integer> rune : pouchRunes(Rs2Inventory.hasRunePouch()).entrySet()) {
+            if (!itemAffectsTransportUsability(rune.getKey().getItemId(), ids)) continue;
+            h[0] = 31 * h[0] + rune.getKey().getItemId();
+            h[0] = 31 * h[0] + rune.getValue();
+        }
         t = System.currentTimeMillis();
         if (useBankItems) {
             Rs2Bank.getAll().forEach(item -> {

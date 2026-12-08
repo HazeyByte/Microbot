@@ -2242,6 +2242,14 @@ public class Rs2Bank {
         return bankItems == null ? Stream.empty() : bankItems.stream();
     }
 
+    /** For searches by name: rows restored from the last session have no names until they are loaded. */
+    private static Stream<Rs2ItemModel> getAllNamed() {
+        // through getAll(), like every other bank read, so callers and tests that replace it see the same rows
+        final List<Rs2ItemModel> bankItems = getAll().collect(Collectors.toList());
+        Rs2ItemModel.loadCompositions(bankItems);
+        return bankItems.stream();
+    }
+
     public static Stream<Rs2ItemModel> getAll(Predicate<Rs2ItemModel> filter) {
         return getAll().filter(filter);
     }
@@ -2284,7 +2292,7 @@ public class Rs2Bank {
      */
     private static Rs2ItemModel findBankItem(String name, boolean exact, int amount) {
         final String lowerCaseName = name.toLowerCase();
-        final Stream<Rs2ItemModel> items = getAll()
+        final Stream<Rs2ItemModel> items = getAllNamed()
                 .filter(x -> exact ? x.getName().equalsIgnoreCase(lowerCaseName) : x.getName().toLowerCase().contains(lowerCaseName))
                 .filter(x -> x.getQuantity() >= amount);
         return exact ? items.findAny().orElse(null) : items.min(Comparator.comparingInt(item -> item.getName().length())).orElse(null);
@@ -2299,7 +2307,7 @@ public class Rs2Bank {
      * @return The first matching item widget, or null if no matching item is found.
      */
     private static Rs2ItemModel findBankItem(Collection<String> names, boolean exact, int amount) {
-        return getAll()
+        return getAllNamed()
                 .filter(item -> names.stream().anyMatch(name -> exact
                         ? item.getName().equalsIgnoreCase(name)
                         : item.getName().toLowerCase().contains(name.toLowerCase())))
@@ -3156,7 +3164,7 @@ public class Rs2Bank {
      * @return the Rs2Item matching the item name, or null if not found.
      */
     public static Rs2ItemModel getBankItem(String itemName, boolean exact) {
-        return rs2BankData.getBankItems().stream()
+        return getAllNamed()
                 .filter(item -> exact
                         ? item.getName().equalsIgnoreCase(itemName)
                         : item.getName().toLowerCase().contains(itemName.toLowerCase()))

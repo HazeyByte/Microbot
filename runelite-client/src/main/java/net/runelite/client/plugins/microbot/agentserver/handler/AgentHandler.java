@@ -33,6 +33,8 @@ public abstract class AgentHandler implements HttpHandler {
 	private static final ThreadLocal<String> requestBody = new ThreadLocal<>();
 
 	protected final Gson gson;
+	// set for handlers on the launcher's status server, which has its own token
+	private Supplier<String> ownToken;
 
 	protected AgentHandler(Gson gson) {
 		this.gson = gson;
@@ -40,6 +42,12 @@ public abstract class AgentHandler implements HttpHandler {
 
 	public static void setTokenSupplier(Supplier<String> supplier) {
 		tokenSupplier = supplier != null ? supplier : () -> null;
+	}
+
+	/** Makes this handler check its own token instead of the agent server plugin's. */
+	public AgentHandler withToken(Supplier<String> token) {
+		this.ownToken = token;
+		return this;
 	}
 
 	public abstract String getPath();
@@ -63,7 +71,7 @@ public abstract class AgentHandler implements HttpHandler {
 			return;
 		}
 
-		String expected = tokenSupplier.get();
+		String expected = ownToken != null ? ownToken.get() : tokenSupplier.get();
 		if (expected != null && !expected.isEmpty()) {
 			String provided = exchange.getRequestHeaders().getFirst(AUTH_HEADER);
 			if (provided == null || !constantTimeEquals(expected, provided)) {

@@ -25,6 +25,22 @@ public class ShortestPathScript extends Script {
     private final Consumer<ManualWalkingNotice> notice;
     private final Consumer<String> unreachableNotice;
 
+    /** How the last walk this script ran ended on its own (arrived, unreachable, gave up); not set when it was cleared. */
+    @Getter
+    private volatile WalkOutcome lastOutcome;
+
+    public static final class WalkOutcome {
+        public final WorldPoint target;
+        public final WalkerState state;
+        public final String reason;
+
+        public WalkOutcome(WorldPoint target, WalkerState state, String reason) {
+            this.target = target;
+            this.state = state;
+            this.reason = reason;
+        }
+    }
+
     enum ManualWalkingNotice {
         PATH_SET, ENABLED, PAUSED, CLEARED
     }
@@ -175,8 +191,11 @@ public class ShortestPathScript extends Script {
                             + ": the walker stopped before getting there.";
                 }
                 // Client-thread reads must not hold this monitor: hotkeys also acquire it.
-                boolean retryAllowed = state == WalkerState.EXIT
-                        && !Thread.currentThread().isInterrupted() && !isLocalPlayerDead() && !isRecentUserStopClear();
+                boolean userStopped = Thread.currentThread().isInterrupted() || isRecentUserStopClear();
+                boolean retryAllowed = state == WalkerState.EXIT && !userStopped && !isLocalPlayerDead();
+                if (state == WalkerState.EXIT && !userStopped) {
+                    reason = exitNotice(target, exitReason());
+                }
                 synchronized (ShortestPathScript.this) {
                     if (taskRevision != revision || stopped) {
                         return;
@@ -188,6 +207,7 @@ public class ShortestPathScript extends Script {
                         return;
                     }
                     if (state == WalkerState.ARRIVED || state == WalkerState.UNREACHABLE || state == WalkerState.EXIT) {
+                        lastOutcome = new WalkOutcome(target, state, reason);
                         if (reason != null) {
                             unreachableNotice.accept(reason);
                         }
@@ -224,12 +244,24 @@ public class ShortestPathScript extends Script {
 
     WalkerState executeWalk(WorldPoint target) {
         return config.walkWithBankedTransports()
-                ? Rs2Walker.walkWithBankedTransportsAndState(target, config.reachedDistance(), false)
+                ? Rs2Walker.walkWithBankedTransportsAndState(target, Math.max(0, config.reachedDistance()), false)
                 : Rs2Walker.walkWithState(target);
     }
 
     String unreachableReason() {
         return Rs2Walker.getLastUnreachableReason();
+    }
+
+    String exitReason() {
+        return Rs2Walker.getLastWalkExitReason();
+    }
+
+    /** A walk that gave up on its own says so; one cleared from outside (cancel:*) was somebody's choice. */
+    static String exitNotice(WorldPoint target, String exitReason) {
+        if (exitReason == null || exitReason.startsWith("cancel:")) {
+            return null;
+        }
+        return "Walk to " + target.getX() + ", " + target.getY() + " stopped early (" + exitReason + ").";
     }
 
     void clearRoute(String reason) {

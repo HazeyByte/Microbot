@@ -53,6 +53,9 @@ public class VirtualMouse extends Mouse {
         }
     }
 
+    private static final int WALK_REAIM_TOLERANCE_PX = 3;
+    private static final int WALK_REAIM_PASSES = 2;
+
     private void handleClick(InputLoop.Emit emit, Point point, boolean rightClick) {
         handleClick(emit, point, rightClick, false, () -> true);
     }
@@ -141,6 +144,8 @@ public class VirtualMouse extends Mouse {
                 if (Rs2UiHelper.isGameObject(entry)) {
                     newPoint = retarget(Rs2UiHelper.getObjectClickbox(entry.getGameObject()), newPoint);
                 }
+
+                newPoint = reaimWalk(entry, newPoint);
             }
 
             handleClick(emit, newPoint, rightClick, quick, () -> {
@@ -152,6 +157,30 @@ public class VirtualMouse extends Mouse {
         return this;
     }
 
+
+    /** The camera follows a running player, so the chosen pixel is on another tile once the mouse arrives. */
+    static Point reaimWalk(NewMenuEntry entry, Point current) {
+        Point aim = current;
+        for (int pass = 0; pass < WALK_REAIM_PASSES; pass++) {
+            Point next = reaimedWalkPoint(aim, entry.liveWalkPoint());
+            if (next == aim) {
+                break;
+            }
+            Microbot.naturalMouse.moveTo(next.getX(), next.getY());
+            aim = next;
+        }
+        if (aim != current) {
+            entry.param0(aim.getX()).param1(aim.getY());
+        }
+        return aim;
+    }
+
+    static Point reaimedWalkPoint(Point aimed, Point live) {
+        if (live == null || Math.hypot(live.getX() - aimed.getX(), live.getY() - aimed.getY()) <= WALK_REAIM_TOLERANCE_PX) {
+            return aimed;
+        }
+        return live;
+    }
 
     static Point retarget(Rectangle clickbox, Point current) {
         if (Rs2UiHelper.isFallbackRectangle(clickbox)) {

@@ -205,7 +205,7 @@ public class TransportExecutionRegistryTest
 			.collect(Collectors.toList());
 
 		assertEquals("only explicitly audited terminal rows may remain fail-closed: " + describe(unsupported),
-			41, unsupported.size());
+			35, unsupported.size());
 		assertTrue("non-terminal execution debt: " + describe(unsupported),
 			unsupported.stream().allMatch(transport ->
 				transport.getType() == TransportType.SHIP
@@ -218,7 +218,6 @@ public class TransportExecutionRegistryTest
 			"BOAT:Board:Boat", 18L,
 			"BOAT:Board:Boaty", 12L,
 			"BOAT:Talk-to:Pirate Pete", 2L,
-			"BOAT:Travel:Rowboat", 6L,
 			"SHIP:Talk-to:Captain Shanks", 3L), debtByInteraction);
 		assertEquals("all teleport spells must have a registered executor",
 			0L, unsupported.stream()
@@ -231,6 +230,112 @@ public class TransportExecutionRegistryTest
 				.filter(transport -> TransportExecutionRegistry.executorFor(transport)
 					.orElse(null) == TransportExecutionRegistry.Executor.HOT_AIR_BALLOON)
 				.count());
+	}
+
+	/**
+	 * Fossil Island rowboats pick their destination by option text: an account that has not unlocked
+	 * every destination sees a shorter menu, so a fixed number can pick the wrong boat.
+	 */
+	@Test
+	public void rowboatRowsWithADestinationLabelAreDialogueDestinations()
+	{
+		WorldPoint camp = new WorldPoint(3724, 3807, 0);
+		for (TransportType type : List.of(TransportType.BOAT, TransportType.SHIP))
+		{
+			Transport rowboat = new Transport(
+				camp, new WorldPoint(3763, 3899, 0), "Row out to sea", type, true,
+				"Travel", "Rowboat", 30914, 4);
+			assertEquals(TransportExecutionRegistry.TerminalTravelMode.DIALOGUE_DESTINATION,
+				TransportExecutionRegistry.terminalTravelModeFor(rowboat).orElse(null));
+			assertTrue(TransportExecutionRegistry.canExecute(rowboat));
+		}
+	}
+
+	/**
+	 * Read in-game 2026-10-31: 1. Row to the barge, 2. Row to the north of the island, 3. Row to the barge
+	 * and travel to the Digsite, 4. Row out to sea, north of the island, 5. Cancel. The option is found by
+	 * "contains", so each label must name exactly one of them.
+	 */
+	@Test
+	public void fossilCampRowboatLabelsEachNameOneOptionOfTheInGameMenu()
+	{
+		List<String> menu = List.of("Row to the barge", "Row to the north of the island",
+			"Row to the barge and travel to the Digsite", "Row out to sea, north of the island", "Cancel");
+		WorldPoint camp = new WorldPoint(3724, 3807, 0);
+		Map<WorldPoint, String> optionByDestination = Transport.loadAllFromResources()
+			.getOrDefault(camp, Set.of()).stream()
+			.filter(transport -> transport.getObjectId() == 30914)
+			.collect(Collectors.toMap(Transport::getDestination, transport ->
+			{
+				String label = transport.getDisplayInfo().toLowerCase();
+				List<String> matches = menu.stream().filter(option -> option.toLowerCase().contains(label))
+					.collect(Collectors.toList());
+				assertEquals("label '" + transport.getDisplayInfo() + "' matches " + matches, 1, matches.size());
+				return matches.get(0);
+			}));
+
+		assertEquals(Map.of(
+			new WorldPoint(3734, 3893, 0), "Row to the north of the island",
+			new WorldPoint(3362, 3445, 0), "Row to the barge and travel to the Digsite",
+			new WorldPoint(3763, 3899, 0), "Row out to sea, north of the island"), optionByDestination);
+	}
+
+	/** A locked destination is missing from the menu, and "contains" must not settle on a neighbour. */
+	@Test
+	public void rowboatLabelPicksAnOptionOnlyWhenExactlyOneMatches()
+	{
+		List<String> camp = List.of("Row to the barge", "Row to the north of the island",
+			"Row to the barge and travel to the Digsite", "Row out to sea, north of the island", "Cancel");
+		assertEquals(1, TransportExecutionRegistry.uniqueOptionIndex(camp, "Row to the north of the island"));
+		assertEquals(3, TransportExecutionRegistry.uniqueOptionIndex(camp, "row out to sea"));
+
+		List<String> lockedCamp = List.of("Row to the barge", "Row to the barge and travel to the Digsite", "Cancel");
+		assertEquals(-1, TransportExecutionRegistry.uniqueOptionIndex(lockedCamp, "Row to the north of the island"));
+		assertEquals(-1, TransportExecutionRegistry.uniqueOptionIndex(camp, "north of the island"));
+		assertEquals(-1, TransportExecutionRegistry.uniqueOptionIndex(camp, null));
+	}
+
+	@Test
+	public void noFossilRowboatLabelIsAMenuNumber()
+	{
+		Set<Integer> rowboats = Set.of(30914, 30915, 30919);
+		List<Transport> rows = Transport.loadAllFromResources().values().stream()
+			.flatMap(Set::stream)
+			.filter(transport -> rowboats.contains(transport.getObjectId()))
+			.collect(Collectors.toList());
+		assertEquals(7, rows.size());
+		for (Transport row : rows)
+		{
+			String label = row.getDisplayInfo();
+			assertTrue("blank label " + row.getDestination(), label != null && !label.isBlank());
+			assertFalse("numbered label " + label, Character.isDigit(label.charAt(0)));
+		}
+	}
+
+	/**
+	 * DIRECT means "the click itself picks the destination". An origin whose one action leads to several
+	 * destinations opens a menu, so a DIRECT row there is planned but can never land (Fossil Island
+	 * camp rowboat -> Digsite, 2026-10-31).
+	 */
+	@Test
+	public void noDirectTerminalTravelSharesItsActionWithAnotherDestination()
+	{
+		Map<String, List<Transport>> byClick = Transport.loadAllFromResources().values().stream()
+			.flatMap(Set::stream)
+			.filter(transport -> TransportExecutionRegistry.executorFor(transport).orElse(null)
+				== TransportExecutionRegistry.Executor.TERMINAL_TRAVEL)
+			.collect(Collectors.groupingBy(transport -> transport.getOrigin() + "|" + transport.getObjectId()
+				+ "|" + transport.getAction().toLowerCase()));
+
+		List<Transport> ambiguous = byClick.values().stream()
+			.filter(rows -> rows.stream().map(Transport::getDestination).distinct().count() > 1)
+			.flatMap(List::stream)
+			.filter(transport -> TransportExecutionRegistry.terminalTravelModeFor(transport).orElse(null)
+				== TransportExecutionRegistry.TerminalTravelMode.DIRECT)
+			.collect(Collectors.toList());
+
+		assertTrue("a DIRECT click cannot choose between destinations: " + describe(ambiguous),
+			ambiguous.isEmpty());
 	}
 
 	private static Transport spell(String displayInfo)

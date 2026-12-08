@@ -537,6 +537,56 @@ public class ClientAlertReporterTest
 		verify(api, never()).sendAlertEvent(any(), any(), any());
 	}
 
+	@Test
+	public void withoutATokenAlertsAreKeptLocallyAndNothingIsSent()
+	{
+		when(token.get()).thenReturn(Optional.empty());
+		Player player = mock(Player.class);
+		when(client.getLocalPlayer()).thenReturn(player);
+
+		reporter.onPluginChanged(new PluginChanged(script, true));
+		reporter.onActorDeath(new ActorDeath(player));
+		reporter.onPluginChanged(new PluginChanged(script, false));
+		reporter.onGameStateChanged(gameState(GameState.LOGGED_IN));
+		reporter.onGameStateChanged(gameState(GameState.LOGIN_SCREEN));
+		when(client.getGameState()).thenReturn(GameState.LOGIN_SCREEN);
+		when(client.getLoginIndex()).thenReturn(ClientAlertReporter.BANNED_LOGIN_INDEX);
+		reporter.checkBanned();
+		reporter.checkBanned();
+
+		verify(api, never()).sendAlertEvent(any(), any(), any());
+		List<String> types = reporter.recentAlerts().stream().map(a -> (String) a.get("type")).collect(Collectors.toList());
+		assertEquals(List.of(AlertEvent.DIED, AlertEvent.SCRIPT_STOPPED, AlertEvent.LOGGED_OUT, AlertEvent.BANNED), types);
+		assertEquals("Fake Fisher", reporter.recentAlerts().get(1).get("plugin"));
+	}
+
+	@Test
+	public void aBanRetriedForTheCloudIsKeptLocallyOnce()
+	{
+		when(sessions.getMicrobotSessionId()).thenReturn(null);
+		when(client.getGameState()).thenReturn(GameState.LOGIN_SCREEN);
+		when(client.getLoginIndex()).thenReturn(ClientAlertReporter.BANNED_LOGIN_INDEX);
+
+		reporter.checkBanned();
+		reporter.checkBanned();
+		reporter.checkBanned();
+
+		assertEquals(1, reporter.recentAlerts().size());
+		assertEquals(AlertEvent.BANNED, reporter.recentAlerts().get(0).get("type"));
+	}
+
+	@Test
+	public void localAlertsKeepOnlyTheLatest()
+	{
+		Player player = mock(Player.class);
+		when(client.getLocalPlayer()).thenReturn(player);
+		for (int i = 0; i < ClientAlertReporter.MAX_LOCAL_ALERTS + 5; i++)
+		{
+			reporter.onActorDeath(new ActorDeath(player));
+		}
+		assertEquals(ClientAlertReporter.MAX_LOCAL_ALERTS, reporter.recentAlerts().size());
+	}
+
 	private void runScheduledTasksRightAway()
 	{
 		doAnswer(invocation ->

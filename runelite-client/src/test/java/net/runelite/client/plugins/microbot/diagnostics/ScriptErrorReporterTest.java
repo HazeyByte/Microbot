@@ -239,13 +239,10 @@ public class ScriptErrorReporterTest
 	}
 
 	@Test
-	public void passesScrubbedErrorsToLinkedAlerts()
+	public void passesScrubbedErrorsToAlertsLinkedOrNot()
 	{
+		// unlinked too: the Sessions view keeps alerts locally; the reporter decides what reaches the cloud
 		reporter.rememberPlayerName("Zezima");
-		log(Level.ERROR, "loop failed", boom());
-		verify(alerts, never()).onScriptError(any(), any(), any());
-
-		when(alerts.isActive()).thenReturn(true);
 		log(Level.ERROR, "Zezima could not bank", new IllegalStateException("Zezima is dead"));
 		ArgumentCaptor<String> message = ArgumentCaptor.forClass(String.class);
 		verify(alerts).onScriptError(eq("some.Script"), any(), message.capture());
