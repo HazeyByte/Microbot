@@ -495,6 +495,72 @@ public class QueueRunnerTest {
         assertEquals(0, game.logouts);
     }
 
+    @Test public void aHotSwappedPluginCarriesOnWhenActiveAgain() {
+        game.loggedIn = true;
+        runner.start(stayIn(recipe(plugin(time(10, 10)))));
+        run(5000);
+        game.running.put(ANVIL, false); // the jar is swapped: stop ...
+        run(2000);
+        assertTrue(status().waitingForUser);
+        game.running.put(ANVIL, true); // ... and start
+        run(2000);
+        assertEquals(QueueState.RUNNING, status().state);
+        assertFalse(status().waitingForUser);
+        assertEquals("carried on without a second start", List.of(ANVIL), game.started);
+        assertTrue(status().events.stream().anyMatch(e -> e.text.equals("Anvil Smither is running again - carrying on")));
+        run(10 * 60_000);
+        assertEquals(QueueState.DONE, status().state);
+    }
+
+    @Test public void aStoppedRespondingWaitDoesNotLiftWhenThePluginIsActive() {
+        game.loggedIn = true;
+        runner.start(stayIn(recipe(plugin())));
+        run(5000);
+        game.hadError.put(ANVIL, true);
+        game.heartbeatAge.put(ANVIL, 181_000L);
+        run(3 * 60_000);
+        game.heartbeatAge.put(ANVIL, 181_000L);
+        run(3 * 60_000);
+        assertTrue(status().waitingForUser);
+        game.running.put(ANVIL, true);
+        run(5000);
+        assertTrue(status().waitingForUser);
+    }
+
+    @Test public void anEnabledPluginWithNoScriptLeftEndsTheStep() {
+        game.loggedIn = true;
+        runner.start(stayIn(recipe(plugin(), logout())));
+        run(5000);
+        game.heartbeatAge.remove(ANVIL); // script shut down, plugin still on
+        run(20_000);
+        assertEquals("not before 30 s", 0, status().stepIndex);
+        run(15_000);
+        assertTrue(status().stepIndex >= 1);
+        assertTrue(status().events.stream().anyMatch(e -> e.text.equals("Anvil Smither: finished (no script running)")));
+    }
+
+    @Test public void aLiveScriptWithNoHeartbeatIsNeverEnded() {
+        game.loggedIn = true;
+        runner.start(stayIn(recipe(plugin(), logout())));
+        run(5000);
+        game.heartbeatAge.put(ANVIL, 120_000L); // registered but quiet
+        run(10 * 60_000);
+        assertEquals(0, status().stepIndex);
+        assertEquals(QueueState.RUNNING, status().state);
+    }
+
+    @Test public void aPluginAlreadyRunningIsUsedNotRestarted() {
+        game.loggedIn = true;
+        game.running.put(ANVIL, true);
+        game.startSucceeds = false; // the plugin refuses a second start
+        runner.start(stayIn(recipe(plugin())));
+        run(5000);
+        assertEquals(QueueState.RUNNING, status().state);
+        assertTrue(game.stopped.isEmpty());
+        assertEquals(List.of(ANVIL), game.started);
+        assertTrue(status().events.stream().anyMatch(e -> e.text.equals("Anvil Smither was already running - using it")));
+    }
+
     @Test public void theRestartCountIsPerStep() {
         game.loggedIn = true;
         runner.start(stayIn(recipe(plugin(time(5, 5)), plugin())));

@@ -26,6 +26,7 @@ public final class QueueRunner {
     static final int HOP_REFUSALS = 3;
     static final int DEFAULT_EXTEND_MINUTES = 30;
     static final long SAVE_PROGRESS_MS = 30_000;
+    static final long NO_SCRIPT_MS = 30_000;
 
     // phases
     static final String BRIDGE = "BRIDGE", BRIDGE_LOGGING_IN = "BRIDGE_LOGGING_IN", BRIDGE_WAIT = "BRIDGE_WAIT";
@@ -264,8 +265,14 @@ public final class QueueRunner {
             return false;
         }
         if (WAITING_FOR_USER.equals(s.phase)) {
-            hold(s.waitReason);
-            return false;
+            // a plugin that merely stopped (a hot swap restarts it) is picked up again once it is active
+            if (s.waitStopped && current().kind == Step.Kind.PLUGIN && ports.pluginActive(current().className)) {
+                leaveWait(name(current()) + " is running again - carrying on", RUNNING);
+                seenActive = true;
+            } else {
+                hold(s.waitReason);
+                return false;
+            }
         }
         if (ports.human()) {
             hold("You're playing - the queue is waiting");
@@ -311,7 +318,12 @@ public final class QueueRunner {
                 ports.takeReport(step.className); // a report from before this start must not end the step
                 // the start confirms the plugin is active: one that finishes within a second is done, not "never started"
                 seenActive = ports.startPlugin(step.className, step.config);
-                if (!seenActive) {
+                if (!seenActive && ports.pluginActive(step.className)) {
+                    // started by hand just before: leave it alone (the start refused, so the step's config was not applied)
+                    seenActive = true;
+                    note(name(step) + " was already running - using it", false);
+                    log.info("{} was already running - using it, the step's settings were not applied", name(step));
+                } else if (!seenActive) {
                     restartOnceOrWait(step, "Could not start " + name(step));
                 }
                 return null;
@@ -383,6 +395,8 @@ public final class QueueRunner {
                 waitForUser(name(step) + ": " + report.get().reason);
             } else {
                 waitForUser(name(step) + " stopped");
+                s.waitStopped = true; // only this wait lifts by itself; a reported reason or a failed restart waits for you
+                persist();
             }
             return null;
         }
@@ -393,6 +407,13 @@ public final class QueueRunner {
         if (ports.activeMillis() - phaseStartActive > STALL_MS && ports.pluginHadError(step.className)
             && ports.msSinceHeartbeat(step.className) > STALL_MS) {
             restartOnceOrWait(step, name(step) + " stopped responding");
+            return null;
+        }
+        // the plugin stays enabled but its script is gone (no registry entry at all, not merely a quiet one): done
+        if (ports.activeMillis() - phaseStartActive >= NO_SCRIPT_MS && ports.msSinceHeartbeat(step.className) == Long.MAX_VALUE) {
+            note(name(step) + ": finished (no script running)", false);
+            log.info("{}: no script running, treating the step as finished", name(step));
+            nextStep();
             return null;
         }
         if (goals(step).stream().anyMatch(g -> g.live && g.current >= g.target)) {
@@ -567,6 +588,7 @@ public final class QueueRunner {
         s.baselines.clear();
         s.restarts = 0;
         s.waitReason = null;
+        s.waitStopped = false;
         resetPhase();
         if (index >= s.recipe.steps.size()) {
             s.phase = FINISH;
@@ -663,6 +685,16 @@ public final class QueueRunner {
         ports.tellPlayer("[Queue] " + s.waitReason + ". Resume, Skip or Stop in the Microbot panel.");
     }
 
+    private void leaveWait(String text, String phase) {
+        note(text, false);
+        s.waitReason = null;
+        s.waitStopped = false;
+        resetPhase();
+        setPhase(phase);
+        state = QueueState.RUNNING;
+        holdReason = null;
+    }
+
     private void fail(String message, String outcome) {
         note("Failed: " + message, true);
         log.warn("Queue stopped: {}", message);
@@ -738,12 +770,7 @@ public final class QueueRunner {
                     }
                     if (WAITING_FOR_USER.equals(s.phase)) {
                         // start the step's plugin again, keeping its time and goal baselines
-                        note("Resumed " + label(current()), false);
-                        s.waitReason = null;
-                        resetPhase();
-                        setPhase(BRIDGE);
-                        state = QueueState.RUNNING;
-                        holdReason = null;
+                        leaveWait("Resumed " + label(current()), BRIDGE);
                     }
                     break;
                 case "skip":

@@ -29,6 +29,8 @@ public class JournalState {
     public boolean stopRequested;
     /** Why the queue waits for the user (phase WAITING_FOR_USER). */
     public String waitReason;
+    /** The wait is only because the plugin stopped: it lifts by itself once the plugin is active again. */
+    public boolean waitStopped;
     /** Restarts after a stall or a failed start in the current step: the second problem waits for the user. */
     public int restarts;
     public String state;

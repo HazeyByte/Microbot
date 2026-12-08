@@ -77,6 +77,15 @@ public class QueueRunnerJournalTest {
         assertEquals("only the remaining hour was needed", QueueState.DONE, resumed.status().state);
     }
 
+    @Test public void theStoppedWaitCauseSurvivesTheJournal() {
+        game.loggedIn = true;
+        runner.start(stayIn(recipe(plugin())));
+        run(runner, 5000);
+        game.running.put(ANVIL, false);
+        run(runner, 2000);
+        assertTrue(journal.read("Testacct#").orElseThrow().waitStopped);
+    }
+
     @Test public void resumeRestartsAPluginThatWasRunning() {
         game.loggedIn = true;
         runner.start(stayIn(recipe(plugin())));

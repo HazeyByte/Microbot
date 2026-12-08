@@ -46,7 +46,7 @@ public interface QueuePorts {
 
     boolean pluginActive(String className);
 
-    /** Milliseconds since any of the plugin's scripts last looped; {@link Long#MAX_VALUE} when none has. */
+    /** Milliseconds since any of the plugin's scripts last looped; {@link Long#MAX_VALUE} when it has no script registered (never looped, or shut down). */
     long msSinceHeartbeat(String className);
 
     boolean pluginHadError(String className);
