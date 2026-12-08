@@ -539,6 +539,16 @@ public class QueueRunnerTest {
         assertTrue(status().events.stream().anyMatch(e -> e.text.equals("Anvil Smither: finished (no script running)")));
     }
 
+    @Test public void aPluginThatNeverHeartbeatsIsNeverEnded() {
+        game.loggedIn = true;
+        game.running.put(ANVIL, true);
+        game.startSucceeds = false; // already on, and it never registers a heartbeat
+        runner.start(stayIn(recipe(plugin(), logout())));
+        run(5 * 60_000);
+        assertEquals(0, status().stepIndex);
+        assertEquals(QueueState.RUNNING, status().state);
+    }
+
     @Test public void aLiveScriptWithNoHeartbeatIsNeverEnded() {
         game.loggedIn = true;
         runner.start(stayIn(recipe(plugin(), logout())));

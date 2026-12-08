@@ -55,6 +55,8 @@ public final class QueueRunner {
     private int attempts;
     private int refusals;
     private boolean seenActive;
+    private boolean heartbeatSeen; // per phase: a restarted plugin starts over
+    private long scriptGoneSince = -1;
     private long lastSavedActiveMs;
 
     public QueueRunner(QueuePorts ports, QueueJournal journal, String profile) {
@@ -409,12 +411,23 @@ public final class QueueRunner {
             restartOnceOrWait(step, name(step) + " stopped responding");
             return null;
         }
-        // the plugin stays enabled but its script is gone (no registry entry at all, not merely a quiet one): done
-        if (ports.activeMillis() - phaseStartActive >= NO_SCRIPT_MS && ports.msSinceHeartbeat(step.className) == Long.MAX_VALUE) {
-            note(name(step) + ": finished (no script running)", false);
-            log.info("{}: no script running, treating the step as finished", name(step));
-            nextStep();
-            return null;
+        // the plugin stays enabled but a script that had a heartbeat has left the registry: done. A plugin that never
+        // registered one (own threads) is never ended by this.
+        long beat = ports.msSinceHeartbeat(step.className);
+        if (beat != Long.MAX_VALUE) {
+            heartbeatSeen = true;
+            scriptGoneSince = -1;
+        } else if (heartbeatSeen) {
+            long now = ports.activeMillis();
+            if (scriptGoneSince < 0) {
+                scriptGoneSince = now;
+            }
+            if (now - scriptGoneSince >= NO_SCRIPT_MS) {
+                note(name(step) + ": finished (no script running)", false);
+                log.info("{}: no script running, treating the step as finished", name(step));
+                nextStep();
+                return null;
+            }
         }
         if (goals(step).stream().anyMatch(g -> g.live && g.current >= g.target)) {
             note(name(step) + ": goal reached", false);
@@ -648,6 +661,8 @@ public final class QueueRunner {
         attempts = 0;
         refusals = 0;
         seenActive = false;
+        heartbeatSeen = false;
+        scriptGoneSince = -1;
     }
 
     private void takeBaselines(Step step) {
