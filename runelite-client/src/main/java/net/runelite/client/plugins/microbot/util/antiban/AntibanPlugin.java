@@ -15,6 +15,7 @@ import net.runelite.client.plugins.microbot.Microbot;
 import net.runelite.client.plugins.microbot.breakhandler.BreakHandlerPlugin;
 import net.runelite.client.plugins.microbot.util.events.PluginPauseEvent;
 import lombok.extern.slf4j.Slf4j;
+import org.slf4j.event.Level;
 import net.runelite.client.plugins.microbot.util.antiban.enums.Activity;
 import net.runelite.client.plugins.microbot.util.antiban.enums.ActivityIntensity;
 import net.runelite.client.plugins.microbot.util.antiban.enums.CombatSkills;
@@ -327,8 +328,8 @@ public class AntibanPlugin extends Plugin {
         }
 
         warnedBreakHandlerDisabled = true;
-        Microbot.showMessage("Micro breaks need BreakHandler. Enable it to use micro breaks.");
-        log.debug("Micro breaks requested but BreakHandler is disabled; respecting user choice.");
+        // A log line, not a dialog: this fires mid-play when a script turns micro breaks on.
+        Microbot.log("Micro breaks need BreakHandler. Enable it to use micro breaks.", Level.WARN);
     }
 
     /**

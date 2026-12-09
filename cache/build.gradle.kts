@@ -113,3 +113,17 @@ afterEvaluate {
         dependsOn(tasks.generateGrammarSource)
     }
 }
+
+// Local tool: dump the door/gate catalogue used by the new walker (util/nav).
+// .\gradlew.bat -p cache dumpDoors -Pcachedir=... -Pxteapath=... -Poutput=...
+tasks.register<JavaExec>("dumpDoors") {
+    group = "application"
+    classpath = sourceSets.main.get().runtimeClasspath
+    mainClass.set("net.runelite.cache.DoorDumper")
+    maxHeapSize = "2g"
+    args(
+        "--cachedir", (findProperty("cachedir") ?: "").toString(),
+        "--xteapath", (findProperty("xteapath") ?: "").toString(),
+        "--output", (findProperty("output") ?: "").toString(),
+    )
+}

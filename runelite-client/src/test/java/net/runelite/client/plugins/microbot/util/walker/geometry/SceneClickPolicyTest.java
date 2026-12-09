@@ -75,6 +75,25 @@ public class SceneClickPolicyTest {
         assertTrue(SceneClickPolicy.isSettled(tile(10, 9), tile(10, 9), target));
     }
 
+    // A click that finished before it was read used to wait the whole 600ms for a destination.
+    @Test
+    public void playerAlreadyOnTheTileIsSettled() {
+        LocalPoint target = tile(10, 10);
+        assertTrue(SceneClickPolicy.isSettled(null, null, target, tile(10, 10)));
+        assertFalse(SceneClickPolicy.isSettled(null, null, target, tile(3, 3)));
+        assertFalse(SceneClickPolicy.isSettled(null, null, target, null));
+        assertTrue(SceneClickPolicy.isSettled(tile(3, 3), tile(10, 10), target, tile(3, 3)));
+    }
+
+    // CodeRabbit 2026-11-11: 65 local units apart is under one tile, but these are different tiles.
+    @Test
+    public void onTheTileMeansTheSameTileNotWithinOne() {
+        LocalPoint intended = new LocalPoint(1344, 1344, WorldView.TOPLEVEL);
+        LocalPoint besideIt = new LocalPoint(1279, 1344, WorldView.TOPLEVEL);
+        assertFalse(SceneClickPolicy.isSettled(null, null, intended, besideIt));
+        assertTrue(SceneClickPolicy.isSettled(null, null, intended, new LocalPoint(1300, 1290, WorldView.TOPLEVEL)));
+    }
+
     @Test
     public void suppressesAfterConsecutiveFailuresForBoundedWindow() {
         SceneClickPolicy policy = SceneClickPolicy.create();
@@ -100,4 +119,23 @@ public class SceneClickPolicyTest {
         policy.reset();
         assertFalse(policy.isSuppressed(30));
     }
+
+	// Lumbridge swamp, 2026-11-07, live: a click on a tile the player had already reached scored MISSED,
+	// and two of those switched canvas clicks off for 3 seconds at the finish.
+	@org.junit.Test
+	public void noDestinationWithThePlayerOnTheTileIsConfirmed()
+	{
+		net.runelite.api.coords.LocalPoint tile = new net.runelite.api.coords.LocalPoint(1280, 1280);
+		org.junit.Assert.assertEquals(SceneClickPolicy.Outcome.CONFIRMED,
+				SceneClickPolicy.classify(null, null, tile, tile));
+	}
+
+	@org.junit.Test
+	public void noDestinationWithThePlayerElsewhereIsStillMissed()
+	{
+		net.runelite.api.coords.LocalPoint tile = new net.runelite.api.coords.LocalPoint(1280, 1280);
+		net.runelite.api.coords.LocalPoint away = new net.runelite.api.coords.LocalPoint(2560, 1280);
+		org.junit.Assert.assertEquals(SceneClickPolicy.Outcome.MISSED,
+				SceneClickPolicy.classify(null, null, tile, away));
+	}
 }

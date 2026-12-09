@@ -7,6 +7,7 @@ import net.runelite.client.plugins.skillcalculator.skills.MagicAction;
 
 import java.util.Arrays;
 import java.util.EnumSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -254,6 +255,12 @@ public final class TransportExecutionRegistry
 			return Optional.empty();
 		}
 
+		// Fossil Island rowboats open a destination menu; the row's display info is text from its option.
+		// Not a number: locked destinations shorten the menu, so a fixed key can pick another boat.
+		if (isRowboat(transport) && !isBlank(transport.getDisplayInfo()))
+		{
+			return Optional.of(TerminalTravelMode.DIALOGUE_DESTINATION);
+		}
 		if (requiresUnsupportedTerminalDestinationSelection(transport))
 		{
 			return Optional.empty();
@@ -270,6 +277,39 @@ public final class TransportExecutionRegistry
 	private static boolean isTerminalTravelType(TransportType type)
 	{
 		return type == TransportType.SHIP || type == TransportType.NPC || type == TransportType.BOAT;
+	}
+
+	/**
+	 * The index of the one option containing {@code label} (case-insensitive), or -1 when none or several
+	 * do. Rowboat menus lose locked destinations, so "first match" can settle on a different boat.
+	 */
+	public static int uniqueOptionIndex(List<String> optionTexts, String label)
+	{
+		if (label == null || label.isBlank())
+		{
+			return -1;
+		}
+		String wanted = label.toLowerCase(Locale.ROOT);
+		int found = -1;
+		for (int i = 0; i < optionTexts.size(); i++)
+		{
+			String text = optionTexts.get(i);
+			if (text != null && text.toLowerCase(Locale.ROOT).contains(wanted))
+			{
+				if (found >= 0)
+				{
+					return -1;
+				}
+				found = i;
+			}
+		}
+		return found;
+	}
+
+	public static boolean isRowboat(Transport transport)
+	{
+		return "Travel".equalsIgnoreCase(transport.getAction())
+			&& "Rowboat".equalsIgnoreCase(transport.getName());
 	}
 
 	private static boolean requiresUnsupportedTerminalDestinationSelection(Transport transport)

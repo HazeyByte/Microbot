@@ -1734,6 +1734,10 @@ final class Rs2WalkerDoors {
         if (strike != DoorAttemptLedger.Strike.STRIKE_OUT) {
             return;
         }
+        // The claim would otherwise keep clicking the refused door, and the replanned route would never run.
+        doorAttemptLedger.recordStrikeOut(fromWp, toWp);
+        doorAttemptLedger.clearLatestAttempt();
+        clearWalledDoorClaim();
         String reason = "door-strike-out (" + mode + ")";
         if (Rs2PathApi.learnBlockedEdge(fromWp, toWp, reason)) {
             doorAttemptLedger.recordWalkScopedBlock(fromWp, toWp);

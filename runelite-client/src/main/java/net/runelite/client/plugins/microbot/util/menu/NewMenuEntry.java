@@ -2,11 +2,13 @@ package net.runelite.client.plugins.microbot.util.menu;
 
 import lombok.Getter;
 import net.runelite.api.*;
+import net.runelite.api.coords.WorldPoint;
 import net.runelite.api.widgets.Widget;
 import org.jetbrains.annotations.NotNull;
 
 import javax.annotation.Nullable;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 public class NewMenuEntry implements MenuEntry {
     @Getter
@@ -29,6 +31,8 @@ public class NewMenuEntry implements MenuEntry {
     private TileObject gameObject;
     private Widget widget;
     private int worldViewId = WorldView.TOPLEVEL;
+    private WorldPoint walkTile;
+    private Function<WorldPoint, Point> walkTileToCanvas;
 
     private NewMenuEntry(int param0, int param1, MenuAction type, int identifier) {
         this.param0 = param0;
@@ -126,6 +130,19 @@ public class NewMenuEntry implements MenuEntry {
     public NewMenuEntry opcode(int opcode) {
         this.type = MenuAction.of(opcode);
         return this;
+    }
+
+    /** A walk click aims at a tile, not a pixel: the mouse re-reads this once it arrives. */
+    public NewMenuEntry walkAim(WorldPoint tile, Function<WorldPoint, Point> toCanvas) {
+        this.walkTile = tile;
+        this.walkTileToCanvas = toCanvas;
+        return this;
+    }
+
+    /** The walk tile's canvas point right now, or null when there is no tile or it is off screen. */
+    @Nullable
+    public Point liveWalkPoint() {
+        return walkTile == null ? null : walkTileToCanvas.apply(walkTile);
     }
 
     public NewMenuEntry param0(int param0) {

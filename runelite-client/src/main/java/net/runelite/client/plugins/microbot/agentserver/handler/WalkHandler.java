@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpExchange;
 import lombok.extern.slf4j.Slf4j;
 import net.runelite.api.coords.WorldPoint;
 import net.runelite.client.plugins.microbot.Microbot;
+import net.runelite.client.plugins.microbot.util.player.Rs2Player;
 import net.runelite.client.plugins.microbot.util.walker.Rs2PathApi;
 import net.runelite.client.plugins.microbot.util.walker.Rs2Walker;
 import net.runelite.client.plugins.microbot.util.walker.WalkerState;
@@ -12,10 +13,13 @@ import net.runelite.client.plugins.microbot.util.walker.WalkerState;
 import java.io.IOException;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 @Slf4j
@@ -25,6 +29,8 @@ public class WalkHandler extends AgentHandler {
 	private static final int MAX_TIMEOUT_SECONDS = 600;
 	private static final int DEFAULT_REACHED_DISTANCE = 0;
 	private static final int MAX_REACHED_DISTANCE = 20;
+	private static final long ARRIVAL_GRACE_MS = 3_000;
+	private static final long SETTLE_MS = 1_800;
 
 	private static final AtomicInteger WALK_THREAD_COUNT = new AtomicInteger(1);
 	private static final ExecutorService WALK_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
@@ -125,11 +131,16 @@ public class WalkHandler extends AgentHandler {
 
 				int distanceToDestination = distanceTo(destination);
 				if (distanceToDestination >= 0 && distanceToDestination <= reachedDistance) {
-					state = WalkerState.ARRIVED;
-					arrivedByPosition = true;
+					WalkerState finished;
+					try {
+						finished = awaitWalkerAfterArrival(walkFuture,
+								arrivalGraceMs(TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())));
+					} finally {
+						clearActiveWalk(walkFuture);
+					}
+					state = finished != null ? finished : WalkerState.ARRIVED;
+					arrivedByPosition = finished == null;
 					timedOut = false;
-					walkFuture.cancel(true);
-					clearActiveWalk(walkFuture);
 					break;
 				}
 
@@ -140,6 +151,11 @@ public class WalkHandler extends AgentHandler {
 				}
 
 				Thread.sleep(Math.min(100, TimeUnit.NANOSECONDS.toMillis(remainingNanos)));
+			}
+			// The walker can answer a step before the player stops: read the position once they have.
+			for (long until = System.currentTimeMillis() + SETTLE_MS;
+				 !timedOut && Rs2Player.isMoving() && System.currentTimeMillis() < until; ) {
+				Thread.sleep(50);
 			}
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
@@ -168,7 +184,8 @@ public class WalkHandler extends AgentHandler {
 			}
 		} else {
 			int distanceToDestination = distanceTo(destination);
-			response.put("success", state == WalkerState.ARRIVED && distanceToDestination <= reachedDistance);
+			boolean reached = distanceToDestination >= 0 && distanceToDestination <= reachedDistance;
+			response.put("success", walkSucceeded(reached, state, arrivedByPosition));
 			response.put("walking", false);
 			response.put("state", state == null ? "UNKNOWN" : state.name());
 			if (arrivedByPosition) {
@@ -176,6 +193,10 @@ public class WalkHandler extends AgentHandler {
 			}
 			if (distanceToDestination >= 0) {
 				response.put("distanceToDestination", distanceToDestination);
+			}
+			String reason = failureReason(state, Rs2Walker.getLastUnreachableReason(), Rs2Walker.getLastWalkExitReason());
+			if (reason != null && !Boolean.TRUE.equals(response.get("success"))) {
+				response.put("reason", reason);
 			}
 		}
 		if (!Boolean.TRUE.equals(response.get("success"))) {
@@ -199,6 +220,43 @@ public class WalkHandler extends AgentHandler {
 		activeWalkReachedDistance = reachedDistance;
 		activeWalk = WALK_EXECUTOR.submit(() -> Rs2Walker.walkWithState(destination, reachedDistance));
 		return activeWalk;
+	}
+
+	/**
+	 * The player standing on the destination does not mean the walker is done: it notices arrival a
+	 * tick later and may still be finishing a transport or bank leg. Interrupting it then logs a bogus
+	 * interrupted-exception / bank_walk failure, so let it return on its own first.
+	 *
+	 * @return the walker's own state, or null if it had to be cancelled after the grace period
+	 * @throws ExecutionException the walker failed; that is a failed walk, not an arrival
+	 */
+	static WalkerState awaitWalkerAfterArrival(Future<WalkerState> walkFuture, long graceMs)
+			throws InterruptedException, ExecutionException {
+		try {
+			return walkFuture.get(graceMs, TimeUnit.MILLISECONDS);
+		} catch (TimeoutException | CancellationException e) {
+			walkFuture.cancel(true);
+			return null;
+		} catch (InterruptedException e) {
+			// The server is stopping: do not leave a walker running that nothing will ever clear.
+			walkFuture.cancel(true);
+			throw e;
+		}
+	}
+
+	/** The walker's own answer decides; standing on the tile only counts when it had to be cancelled. */
+	static boolean walkSucceeded(boolean reached, WalkerState state, boolean arrivedByPosition) {
+		return reached && (state == WalkerState.ARRIVED || arrivedByPosition);
+	}
+
+	/** UNREACHABLE carries the walker's explanation; any other failed state carries why the walk gave up. */
+	static String failureReason(WalkerState state, String unreachableReason, String exitReason) {
+		return state == WalkerState.UNREACHABLE && unreachableReason != null ? unreachableReason : exitReason;
+	}
+
+	/** The grace is part of the request's timeout, never added on top of it. */
+	static long arrivalGraceMs(long remainingMs) {
+		return Math.max(0, Math.min(ARRIVAL_GRACE_MS, remainingMs));
 	}
 
 	private static synchronized void clearActiveWalk(Future<WalkerState> walkFuture) {

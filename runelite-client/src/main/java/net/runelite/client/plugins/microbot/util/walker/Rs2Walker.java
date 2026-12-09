@@ -17,8 +17,11 @@ import net.runelite.api.widgets.ComponentID;
 import net.runelite.api.widgets.Widget;
 import net.runelite.client.plugins.devtools.MovementFlag;
 import net.runelite.client.plugins.microbot.Microbot;
+import net.runelite.client.plugins.microbot.ScriptPauseController;
 import net.runelite.client.plugins.microbot.globval.enums.InterfaceTab;
 import net.runelite.client.plugins.microbot.shortestpath.*;
+import net.runelite.client.plugins.microbot.shortestpath.pathfinder.CollisionMap;
+import net.runelite.client.plugins.microbot.shortestpath.pathfinder.PathfinderConfig;
 import net.runelite.client.plugins.microbot.shortestpath.pathfinder.UnreachableRouteExplainer;
 import net.runelite.client.plugins.microbot.util.bank.Rs2Bank;
 import net.runelite.client.plugins.microbot.util.bank.enums.BankLocation;
@@ -47,7 +50,9 @@ import net.runelite.client.plugins.microbot.util.leaguetransport.Rs2LeaguesTrans
 import net.runelite.client.plugins.microbot.util.leaguetransport.SeasonalTransportHandler;
 import net.runelite.client.plugins.microbot.util.leaguetransport.SeasonalTransportHandlers;
 import net.runelite.client.plugins.microbot.util.logging.Rs2LogRateLimit;
+import java.util.function.BiPredicate;
 import java.util.function.BooleanSupplier;
+import java.util.function.IntBinaryOperator;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import org.slf4j.event.Level;
@@ -66,6 +71,7 @@ import net.runelite.client.plugins.microbot.util.walker.door.Rs2DoorProbe;
 import net.runelite.client.plugins.microbot.util.walker.door.Rs2DoorAheadResolver;
 import net.runelite.client.plugins.microbot.util.walker.door.Rs2DoorGeometry;
 import net.runelite.client.plugins.microbot.util.walker.geometry.RouteCameraPolicy;
+import net.runelite.client.plugins.microbot.util.walker.geometry.RouteFinishPolicy;
 import net.runelite.client.plugins.microbot.util.walker.geometry.WalkerPathGeometry;
 import net.runelite.client.plugins.microbot.util.walker.obstacle.MineableResolver;
 import net.runelite.client.plugins.microbot.util.walker.obstacle.ObstacleResolution;
@@ -125,6 +131,28 @@ public class Rs2Walker {
     public static ShortestPathConfig config;
     // stuck/movement tracking state migrated to WalkerRouteState (see routeState)
     static volatile WorldPoint currentTarget;
+    /** Route that was active when {@link #isWalkCancelled} last stopped a walk for user input. */
+    static volatile WorldPoint humanCancelledTarget;
+    /** A resumed walk is the same walk: it keeps the door and transport blocks it already earned. */
+    /**
+     * Per thread: the lock is released while a resume waits and during a Leagues teleport wait, and
+     * another thread's walk taken in between must neither keep this walk's blocks nor clear its flag.
+     */
+    private static final ThreadLocal<Boolean> RESUMING_AFTER_TAKEOVER = new ThreadLocal<>();
+
+    static boolean isResumingAfterTakeover() {
+        return Boolean.TRUE.equals(RESUMING_AFTER_TAKEOVER.get());
+    }
+
+    static void setResumingAfterTakeover(boolean resuming) {
+        if (resuming) {
+            RESUMING_AFTER_TAKEOVER.set(Boolean.TRUE);
+        } else {
+            RESUMING_AFTER_TAKEOVER.remove();
+        }
+    }
+    // shortcut: a user still active after 30s keeps the route but ends the walk; make it configurable if anyone asks.
+    static final long TAKEOVER_RESUME_MAX_WAIT_MS = 30_000L;
     private static long lastRouteCameraAlignAtNanos;
     private static long routeCameraTurnGeneration;
     private static long nextRouteCameraVariationAtNanos;
@@ -241,6 +269,15 @@ public class Rs2Walker {
      * two steps of path-vs-Euclidean slack inside that budget.
      */
     static final int ZOOMED_OUT_MINIMAP_REACH_CAP = 18;
+    /**
+     * Ceiling for the steady route click on a zoomed-out minimap. Only the selection that runs the
+     * walled-click net may go past {@link #ZOOMED_OUT_MINIMAP_REACH_CAP}, and it widens that net to
+     * {@link #ROUTE_STRIDE_STEP_BUDGET} to do so. Measured: the search costs about 20ms at 20 and at 50 steps.
+     */
+    static final int ROUTE_STRIDE_REACH_CAP = 36;
+    /** Keeps the two steps of path-vs-Euclidean slack {@link #ZOOMED_OUT_MINIMAP_REACH_CAP} has inside its budget. */
+    static final int ROUTE_STRIDE_STEP_BUDGET = 40;
+    static final int ROUTE_STRIDE_DETOUR_SLACK_STEPS = 4;
     /**
      * Floor for zoom-shrunk strides. The first cut of zoom awareness floored at the flat
      * {@link #NORMAL_MINIMAP_REACH_EUCLIDEAN}, which quietly broke the zoomed-IN half of the
@@ -393,15 +430,19 @@ public class Rs2Walker {
         return wp.getX() + "," + wp.getY() + ",p" + wp.getPlane();
     }
 
-    private static void markWalkSessionStart(WorldPoint target) {
+    static void markWalkSessionStart(WorldPoint target) {
 		testRecoveryReplanRequests.set(0);
 		WalkEvidenceContext evidence = walkEvidenceContext.get();
 		if (evidence != null)
 		{
 			evidence.started = true;
 		}
+        // A resumed pass of the same goal keeps knowing the goal had a route, or a sealed rim reads as ARRIVED (BUG-002).
+        boolean goalRouted = isResumingAfterTakeover() && target.equals(routeState.requestedGoal)
+                && routeState.requestedGoalRouted;
         resetWalkSessionState();
         routeState.requestedGoal = target;
+        routeState.requestedGoalRouted = goalRouted;
         WebWalkLog.tmark("walk_start", 0, target, Rs2Player.getWorldLocation(), "target_set");
     }
 
@@ -457,6 +498,7 @@ public class Rs2Walker {
         routeState.adjacentRefusalDoorAttempted = false;
         routeState.requestedGoal = null;
         routeState.sealedRimRetargets = 0;
+        routeState.requestedGoalRouted = false;
         resetRouteProgress();
         synchronized (expectedTransportDestinations) {
             expectedTransportDestinations.clear();
@@ -663,7 +705,8 @@ public class Rs2Walker {
     }
 
     static int reachedDistanceOrDefault() {
-        return config != null ? config.reachedDistance() : 10;
+        // -1 ("never", a path-overlay setting) is not a walk distance: the route API rejects it.
+        return config != null ? Math.max(0, config.reachedDistance()) : 10;
     }
 
     private static ObstaclePolicy obstaclePolicyForCurrentPhase() {
@@ -697,6 +740,82 @@ public class Rs2Walker {
             return Math.min(cfg, 2);
         }
         return cfg;
+    }
+
+    /**
+     * A blocked goal (a fishing spot in the water, a rock) can never be stood on, so standing on the route's
+     * last tile is as close as any walk gets: arrived, if that tile is within the caller's distance and no wall
+     * stands between it and the goal. Only the route's own last tile counts; a tile merely near it may be on
+     * the wrong side of a wall.
+     */
+    static boolean arrivedAtBlockedGoalApproach(WorldPoint player, WorldPoint goal, WorldPoint pathLast, int distance) {
+        if (goal == null) {
+            return false;
+        }
+        PathfinderConfig config = Rs2PathApi.getPathfinderConfig();
+        return arrivedAtBlockedGoalOrRequested(player, goal, routeState.requestedGoal, pathLast, distance,
+                config == null ? null : config.getMap(), Rs2WalkerMovement::seesTile);
+    }
+
+    /**
+     * The sealed-goal retarget can swap a blocked goal for an open tile that is just as unreachable, so the
+     * goal the caller asked for must still count.
+     */
+    static boolean arrivedAtBlockedGoalOrRequested(WorldPoint player, WorldPoint goal, WorldPoint requested,
+                                                   WorldPoint pathLast, int distance, CollisionMap map,
+                                                   BiPredicate<WorldPoint, WorldPoint> sees) {
+        return seesBlockedGoalFromRouteEnd(player, goal, pathLast, distance, map, sees)
+                || (requested != null && !requested.equals(goal)
+                && seesBlockedGoalFromRouteEnd(player, requested, pathLast, distance, map, sees));
+    }
+
+    private static boolean seesBlockedGoalFromRouteEnd(WorldPoint player, WorldPoint goal, WorldPoint pathLast,
+                                                       int distance, CollisionMap map,
+                                                       BiPredicate<WorldPoint, WorldPoint> sees) {
+        return arrivedAtBlockedGoalApproach(player, goal, pathLast, distance, map)
+                && sightReachesGoal(player, goal, sees);
+    }
+
+    /**
+     * Water and a thick wall look alike to the collision map, so only the game's line of sight separates them.
+     * A rock goal blocks sight of itself, so this stops one tile short of the goal.
+     */
+    static boolean sightReachesGoal(WorldPoint player, WorldPoint goal, BiPredicate<WorldPoint, WorldPoint> sees) {
+        WorldPoint last = player;
+        int x = player.getX();
+        int y = player.getY();
+        while (x != goal.getX() || y != goal.getY()) {
+            last = new WorldPoint(x, y, player.getPlane());
+            x += Integer.signum(goal.getX() - x);
+            y += Integer.signum(goal.getY() - y);
+        }
+        return last.equals(player) || sees.test(player, last);
+    }
+
+    /** Static collision only, so it is safe off the client thread; an unmapped region is not called blocked. */
+    static boolean arrivedAtBlockedGoalApproach(WorldPoint player, WorldPoint goal, WorldPoint pathLast, int distance,
+                                                CollisionMap map) {
+        if (map == null || player == null || goal == null || !player.equals(pathLast)
+                || pathLast.distanceTo(goal) > distance || pathLast.getPlane() != goal.getPlane()) {
+            return false;
+        }
+        int z = goal.getPlane();
+        if (!map.hasRegion(goal.getX(), goal.getY()) || !map.isBlocked(goal.getX(), goal.getY(), z)) {
+            return false;
+        }
+        // Walk the straight line to the goal: blocked tiles (water, the object) may be crossed, a wall may not.
+        int x = pathLast.getX();
+        int y = pathLast.getY();
+        while (x != goal.getX() || y != goal.getY()) {
+            int dx = Integer.signum(goal.getX() - x);
+            int dy = Integer.signum(goal.getY() - y);
+            if (!map.isBlocked(x + dx, y + dy, z) && !map.canStep(x, y, z, dx, dy)) {
+                return false;
+            }
+            x += dx;
+            y += dy;
+        }
+        return true;
     }
 
     static final int RANDOMIZED_FINISH_MAX_RADIUS = 3;
@@ -795,6 +914,7 @@ public class Rs2Walker {
     }
 
     private static void traceProcessWalkExit(String reason, WorldPoint target, int processWalkTail) {
+        lastWalkExitReason = reason;
         WorldPoint activeTarget = currentTarget;
         WebWalkLog.exitDetailDebug(
                 "trace={} target={} currentTarget={} interim={} stuck={} tailIdx={}/{} intr={} player={}",
@@ -1214,6 +1334,37 @@ public class Rs2Walker {
     }
 
     /**
+     * {@link #walkWithState(WorldPoint, int)} that gives up after {@code timeoutMs}: the route is cleared and
+     * {@link WalkerState#EXIT} returned, with {@link #getLastWalkExitReason()} {@code "timeout"}. The deadline
+     * is read at the walker's cancel checkpoints, so a transport in progress can overrun it by a few seconds.
+     */
+    public static WalkerState walkWithState(WorldPoint target, int distance, long timeoutMs) {
+        WalkDeadline deadline = new WalkDeadline(System.currentTimeMillis() + timeoutMs);
+        WalkerState state = walkWithStateUntil(target, distance, deadline);
+        if (!deadline.passed) {
+            return state;
+        }
+        clearWalkingRoute("rs2walker:walk-timeout");
+        lastWalkExitReason = "timeout";
+        return WalkerState.EXIT;
+    }
+
+    /** A class, not a lambda: the client-thread guardrail baseline is keyed on lambda numbering. */
+    private static final class WalkDeadline implements BooleanSupplier {
+        private final long atMs;
+        private volatile boolean passed;
+
+        private WalkDeadline(long atMs) {
+            this.atMs = atMs;
+        }
+
+        @Override
+        public boolean getAsBoolean() {
+            return passed = System.currentTimeMillis() >= atMs;
+        }
+    }
+
+    /**
      * Runs {@code action} while temporarily releasing {@link #walkerLock} for the current thread.
      * Used by long-running Leagues teleport wait so a second {@link #walkWithState} can proceed instead of blocking
      * on {@link java.util.concurrent.locks.ReentrantLock#lockInterruptibly()} for the full teleport timeout.
@@ -1252,6 +1403,16 @@ public class Rs2Walker {
         }
     }
 
+    /**
+     * The walk's own steps ("Travel Spirit tree") describe the walk, not what the caller does next. A nested walk
+     * leaves the status to the walk around it, and a pause shows its own status and clears it on resume.
+     */
+    static void clearStatusIfOutermost() {
+        if (walkerLock.getHoldCount() <= 1) {
+            ScriptPauseController.setStatusUnlessPaused("IDLE");
+        }
+    }
+
     public static WalkerState walkWithState(WorldPoint target, int distance) {
         if (config == null) {
             return WalkerState.EXIT;
@@ -1274,11 +1435,16 @@ public class Rs2Walker {
                 return WalkerState.EXIT;
             }
         }
+        // "I can't reach that!" from the walk's own door or transport clicks must not send the caller's next
+        // NPC or object click into a recovery walk. A flag raised before the walk is the caller's and stays.
+        boolean cantReachBefore = Microbot.cantReachTarget;
         try {
-			return withShadowExecutionEvidence(() -> config.walkWithBankedTransports()
+			return walkResumingAfterTakeover(() -> config.walkWithBankedTransports()
 					? walkWithBankedTransportsAndStateLocked(target, distance, false)
 					: walkWithStateInternal(target, distance));
         } finally {
+            Microbot.cantReachTarget &= cantReachBefore;
+            clearStatusIfOutermost();
             walkerLock.unlock();
         }
     }
@@ -1342,6 +1508,8 @@ public class Rs2Walker {
         }
         finally
         {
+            clearTakeoverMarkerIfOutermost();
+            clearStatusIfOutermost();
             walkerLock.unlock();
         }
     }
@@ -1356,6 +1524,7 @@ public class Rs2Walker {
         Objects.requireNonNull(target, "walk target");
         currentWalkDistance = Math.max(0, distance);
         lastUnreachableReason = null;
+        lastWalkExitReason = null;
         if (isClientThread()) {
             log.warn("Please do not call the walker from the main thread");
             return WalkerState.EXIT;
@@ -1403,9 +1572,12 @@ public class Rs2Walker {
         if (routeStatus.isCalculating()) {
             return WalkerState.MOVING;
         }
-        boolean hasCurrentPath = routeStatus.isReady()
-                && routeStatus.getTargets().contains(target);
+        boolean plannedWithCurrentTransports = routeStatus.isReady() && routeStatus.getTargets().contains(target) && Rs2PathApi.isActiveRoutePlannedWithCurrentTransports(routeStatus.getGeneration());
+        boolean hasCurrentPath = canReuseActiveRoute(routeStatus, target, plannedWithCurrentTransports);
         if (!hasCurrentPath) {
+            if (routeStatus.isReady() && routeStatus.getTargets().contains(target)) {
+                WebWalkLog.spInfo("stale_route_replan | target={} source=walk", compactWorldPoint(target));
+            }
             setTarget(target);
         } else {
             currentTarget = target;
@@ -1433,8 +1605,20 @@ public class Rs2Walker {
         return processWalk(target, distance);
     }
 
+    /**
+     * A finished route to this target is reused only if it was planned with today's transports. After a
+     * bank withdrawal the old route predates the withdrawn teleport item (Fossil Island: Ring of wealth
+     * withdrawn, pre-withdraw rowboat route walked anyway).
+     */
+    static boolean canReuseActiveRoute(Rs2ActiveRouteStatus routeStatus, WorldPoint target,
+                                       boolean plannedWithCurrentTransports) {
+        return plannedWithCurrentTransports
+                && routeStatus.isReady()
+                && routeStatus.getTargets().contains(target);
+    }
+
     static void withdrawPreviousWalkScopedBlocks(int walkerLockHoldCount) {
-        if (walkerLockHoldCount > 1) {
+        if (walkerLockHoldCount > 1 || isResumingAfterTakeover()) {
             return;
         }
         withdrawWalkScopedDoorBlocks();
@@ -1494,10 +1678,15 @@ public class Rs2Walker {
         int distToTarget = playerLoc.distanceTo(target);
         LocalPoint localTarget = LocalPoint.fromWorld(Microbot.getClient().getTopLevelWorldView(), target);
         boolean walkableCheck = localTarget != null && Rs2Tile.isWalkable(localTarget);
-        boolean reachableTileCheck = distToTarget <= distance
-                && Rs2Tile.getReachableTilesFromTile(playerLoc, distance).containsKey(target);
-        if (reachableTileCheck || (!walkableCheck && distToTarget <= distance)) {
+        Map<WorldPoint, Integer> reachable = distToTarget <= distance
+                ? Rs2Tile.getReachableTilesFromTile(playerLoc, distance)
+                : Collections.emptyMap();
+        if (arrivedForWalkStep(walkableCheck, distToTarget, distance, target, reachable)) {
             return WalkerState.ARRIVED;
+        }
+        // Another thread's blocking walk owns the route: retargeting here would cancel it.
+        if (walkerLock.isLocked() && !walkerLock.isHeldByCurrentThread()) {
+            return WalkerState.MOVING;
         }
 
         // (Re)start pathfinding ONLY when the caller's goal changes. Do NOT re-target while the path is
@@ -1511,6 +1700,15 @@ public class Rs2Walker {
         if (!routeStatus.isReady()) {
             return WalkerState.MOVING; // path still computing — wait, don't reset it
         }
+        // Same target, but planned before the caller withdrew/equipped a transport item: replan once.
+        if (!Rs2PathApi.isActiveRoutePlannedWithCurrentTransports(routeStatus.getGeneration())) {
+            // The replan runs on another thread; until it lands, later calls see this route again.
+            if (claimStaleReplan(routeStatus.getGeneration(), System.currentTimeMillis())) {
+                WebWalkLog.spInfo("stale_route_replan | target={} source=walkStep", compactWorldPoint(target));
+                setTarget(target);
+            }
+            return WalkerState.MOVING;
+        }
 
         // Already in transit toward the last click — let it resolve instead of spamming clicks.
         if (Rs2Player.isMoving()) {
@@ -1521,6 +1719,14 @@ public class Rs2Walker {
         final List<WorldPoint> path = routeStatus.getWalkablePath();
         if (!walkStepPathReachesTarget(path, target, distance)) {
             setTarget(null, "rs2walker:walkStep:no-walkable-path");
+            recordUnreachableReason(target, "no walkable route gets within " + distance
+                    + " tiles. It may need a door or transport, which walkStep does not use.");
+            return WalkerState.UNREACHABLE;
+        }
+        // In range but not arrived means a wall is between: a route that ends where we stand never gets closer.
+        if (distToTarget <= distance && playerLoc.equals(path.get(path.size() - 1))) {
+            setTarget(null, "rs2walker:walkStep:walled-off");
+            recordUnreachableReason(target, "it is within " + distance + " tiles but behind a wall from here.");
             return WalkerState.UNREACHABLE;
         }
 
@@ -1745,6 +1951,20 @@ public class Rs2Walker {
      * accepting it would repeatedly click the same endpoint and report {@link WalkerState#MOVING}
      * forever.
      */
+    /**
+     * Same arrival rule as the blocking walk: a tile you cannot stand on (door, chest, booth) counts only
+     * when somewhere beside it is reachable, so a wall in between is not an arrival. An empty reachable
+     * map means the scan was unavailable and falls back to distance alone.
+     */
+    static boolean arrivedForWalkStep(boolean targetWalkable, int distToTarget, int distance, WorldPoint target,
+                                      Map<WorldPoint, Integer> reachable) {
+        if (distToTarget > distance) {
+            return false;
+        }
+        return reachable.containsKey(target)
+                || (!targetWalkable && (reachable.isEmpty() || hasReachableNeighbour(target, reachable)));
+    }
+
     static boolean walkStepPathReachesTarget(List<WorldPoint> path, WorldPoint target, int distance) {
         if (path == null || path.isEmpty() || target == null) {
             return false;
@@ -1791,6 +2011,17 @@ public class Rs2Walker {
         return lastUnreachableReason;
     }
 
+    private static volatile String lastWalkExitReason;
+
+    /**
+     * Why the last blocking walk gave up without arriving, e.g. {@code not-logged-in}, {@code timeout},
+     * {@code closest-index-none}; null when it did not. {@code cancel:<where>} means the route was cleared
+     * from outside the walk: {@link #getLastRouteClearReason()} then says by what.
+     */
+    public static String getLastWalkExitReason() {
+        return lastWalkExitReason;
+    }
+
     private static final long UNREACHABLE_EXPLANATION_REUSE_MS = 60_000L;
     private static WorldPoint explainedTarget;
     private static WorldPoint explainedFrom;
@@ -1820,6 +2051,41 @@ public class Rs2Walker {
         String reason = "Can't reach " + target.getX() + ", " + target.getY() + ": " + detail;
         lastUnreachableReason = reason;
         log.warn("[Walker] {}", reason);
+    }
+
+    /**
+     * Wilderness warnings are confirmed only for a route that goes into the Wilderness. A warning raised by
+     * anything else (a stray lever or ditch click) is left for the next route click to dismiss.
+     */
+    private static void acceptRouteWarnings(List<WorldPoint> path, WorldPoint target) {
+        // Edgeville/ardy wilderness lever warning
+        if (Rs2Widget.isWidgetVisible(229, 1) && routeEntersWilderness(path, target)) {
+            if (Rs2Dialogue.getDialogueText().equalsIgnoreCase("Warning! The lever will teleport you deep into the Wilderness.")) {
+                log.info("Detected Wilderness lever warning, interacting...");
+                Rs2Dialogue.clickContinue();
+                Rs2Dialogue.sleepUntilHasQuestion("Are you sure you wish to pull it?");
+                Rs2Dialogue.clickOption("Yes, I'm brave.");
+                sleep(1200, 2400);
+            }
+        }
+
+        acceptCwsWarning();
+
+        if (Rs2Widget.isWildernessInterfaceOpen() && routeEntersWilderness(path, target) && Rs2Widget.enterWilderness()) {
+            sleepUntil(Rs2Player::isAnimating);
+        }
+    }
+
+    static boolean routeEntersWilderness(List<WorldPoint> path, WorldPoint target) {
+        if (Rs2PathApi.isInWilderness(target)) {
+            return true;
+        }
+        for (WorldPoint step : path) {
+            if (Rs2PathApi.isInWilderness(step)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static WalkerState processWalk(WorldPoint target, int distance) {
@@ -1852,12 +2118,30 @@ public class Rs2Walker {
             return WalkerState.EXIT;
         }
         boolean arrived = playerLoc.distanceTo(target) <= tightFinishThreshold(target, endpoint, distance)
+                || arrivedAtBlockedGoalApproach(playerLoc, target, endpoint, distance)
                 || randomizedFinishZone(target, endpoint, distance).contains(playerLoc);
         if (!arrived) {
             traceProcessWalkExit("path-endpoint-short-of-target", target, processWalkTail);
         }
         setTarget(null, "rs2walker:processWalk:reached-path-endpoint");
         return arrived ? WalkerState.ARRIVED : WalkerState.EXIT;
+    }
+
+    /**
+     * A sealed goal is meant to end beside it, but a refused door also moves the goal to the rim under the
+     * player. That walk did not get where it was asked to go, and walkTo reads ARRIVED as success. Every
+     * way of arriving at the rim returns through the retarget, so this is the one place to correct it.
+     */
+    static WalkerState rimWalkState(WalkerState state, WorldPoint player, WorldPoint goal, int distance,
+                                    boolean goalWasRouted, boolean doorStruckOut) {
+        boolean refused = goalWasRouted && doorStruckOut && player != null && goal != null
+                && player.distanceTo(goal) > distance;
+        return state == WalkerState.ARRIVED && refused ? WalkerState.UNREACHABLE : state;
+    }
+
+    /** Only a tile from the route selection passed the walled-click check, so only it may use the long stride. */
+    static int clickClampReach(String fallbackTag, int strideReach, int normalReach) {
+        return "-".equals(fallbackTag) ? strideReach : normalReach;
     }
 
     private static WalkerState processWalk(WorldPoint target, int distance, int partialRetries) {
@@ -1971,9 +2255,9 @@ public class Rs2Walker {
             pathfinderPendingSinceMs = 0L;
 			captureActiveRouteComparisonEligibility(routeStatus.getGeneration());
 
-			if (consumeRecoveryReplanForTest())
+			if (consumeRecoveryReplanForTest() || transportItemGainedSincePlanned(target, routeStatus))
 			{
-				WebWalkLog.spDebug("test_recovery_replan | target={}", target);
+				// Each trigger logs its own reason; a mid-walk replan is recovery evidence either way.
 				recalculatePathForRecovery();
 				continue;
 			}
@@ -1997,9 +2281,17 @@ public class Rs2Walker {
             }
 
             boolean partialPath = false;
+            if (dst != null && dst.distanceTo(target) <= distance && target.equals(routeState.requestedGoal)) {
+                routeState.requestedGoalRouted = true;
+            }
             if (dst == null || dst.distanceTo(target) > distance) {
+                // Read first: finishing the walk clears it.
+                final boolean goalWasRouted = routeState.requestedGoalRouted;
                 final WorldPoint sealedRim = consumeSealedRimRetarget(target, dst, walkLoop.playerLoc, distance);
-                if (sealedRim != null) { return processWalk(sealedRim, distance, partialRetries); }
+                if (sealedRim != null) {
+                    return rimWalkState(processWalk(sealedRim, distance, partialRetries), Rs2Player.getWorldLocation(),
+                            target, distance, goalWasRouted, doorAttemptLedger.hasStrikeOuts());
+                }
                 boolean searchExhausted = routeStatus.getTerminationReason().orElse(null)
                         == Rs2RouteTermination.SEARCH_EXHAUSTED;
                 if (path != null && path.size() > 1 && !searchExhausted) {
@@ -2090,12 +2382,11 @@ public class Rs2Walker {
                 clearInterimTarget("stall-recalc");
                 if (immediateRouteTransportPending) {
                     WebWalkLog.spDebug("stall_recovery_suppressed | reason=immediate-route-transport idx={}", earlyRouteStartIdx);
-                } else if (walkLoop.idle()) {
-					recalculatePathForRecovery();
-                    tryIssueRouteRecoveryClick(rawPath, path, target, distance, "stall recovery click");
-                    continue;
                 } else {
 					recalculatePathForRecovery();
+                    if (stallRecoveryMayClick(walkLoop.idle(), walkLoop.moving, Rs2Player.isInCombat())) {
+                        tryIssueRouteRecoveryClick(rawPath, path, target, distance, "stall recovery click");
+                    }
                     continue;
                 }
             }
@@ -2181,23 +2472,7 @@ public class Rs2Walker {
 
             manageRunEnergy(path.size());
 
-            // Edgeville/ardy wilderness lever warning
-            if (Rs2Widget.isWidgetVisible(229, 1)) {
-                if (Rs2Dialogue.getDialogueText().equalsIgnoreCase("Warning! The lever will teleport you deep into the Wilderness.")) {
-                    log.info("Detected Wilderness lever warning, interacting...");
-                    Rs2Dialogue.clickContinue();
-                    Rs2Dialogue.sleepUntilHasQuestion("Are you sure you wish to pull it?");
-                    Rs2Dialogue.clickOption("Yes, I'm brave.");
-                    sleep(1200, 2400);
-                }
-            }
-
-            acceptCwsWarning();
-
-
-            if (Rs2Widget.enterWilderness()) {
-                sleepUntil(Rs2Player::isAnimating);
-            }
+            acceptRouteWarnings(path, target);
 
             boolean doorOrTransportResult = false;
             boolean inInstance = Microbot.getClient().getTopLevelWorldView().isInstance();
@@ -2924,6 +3199,8 @@ public class Rs2Walker {
                     // cardinal tiles reach ~13, diagonals ~9. Empirically 14 was too
                     // optimistic (clicks at 13.5–13.9 Euclidean missed the clip).
                     final int MINIMAP_REACH_EUCLIDEAN = normalMinimapReach();
+                    final int ROUTE_STRIDE_EUCLIDEAN = mainRouteClickReach(MINIMAP_REACH_EUCLIDEAN);
+                    final boolean minimapFirst = minimapFirstRouteClicks();
 
 					// Checkpoint-style walking: once we set a minimap flag, let the player actually
 					// travel toward it. Do not keep recalculating/clicking new targets mid-run.
@@ -3053,7 +3330,7 @@ public class Rs2Walker {
                     WorldPoint posBefore = playerLoc;
                     int rawAnchorIndex = rawIndexForSmoothedIndex(i, smoothedToRaw, rawPath);
                     WorldPoint rawRouteTarget = inInstance ? null
-                            : selectRouteClickTarget(rawPath, playerLoc, MINIMAP_REACH_EUCLIDEAN - 1, rawAnchorIndex);
+                            : selectRouteClickTarget(rawPath, playerLoc, ROUTE_STRIDE_EUCLIDEAN - 1, rawAnchorIndex, minimapFirst);
                     WorldPoint clickTarget;
                     String fallbackTag = "-";
                     if (rawRouteTarget != null && !rawRouteTarget.equals(playerLoc)) {
@@ -3085,7 +3362,8 @@ public class Rs2Walker {
                         doorOrTransportResult = claimedDoorExit.isDoorLike();
                         exit = claimedDoorExit; break;
                     }
-                    clickTarget = RouteRecovery.clampToEuclideanRadius(playerLoc, clickTarget, MINIMAP_REACH_EUCLIDEAN - 1);
+                    int clickReach = clickClampReach(fallbackTag, ROUTE_STRIDE_EUCLIDEAN, MINIMAP_REACH_EUCLIDEAN);
+                    clickTarget = RouteRecovery.clampToEuclideanRadius(playerLoc, clickTarget, clickReach - 1);
                     long nowBeforeClick = System.currentTimeMillis();
                     if (routeState.lastTransportHandledAtMs > 0
                             && nowBeforeClick - routeState.lastTransportHandledAtMs <= POST_TRANSPORT_PATH_TMARK_WINDOW_MS) {
@@ -3099,7 +3377,7 @@ public class Rs2Walker {
                             "to=" + compactWorldPoint(clickTarget)
                                     + " sel=" + routeState.lastRouteClickTier + " fb=" + fallbackTag);
                     WorldPoint clickedTarget = clickMiniMapOrFallback(rawPath, clickTarget, playerLoc,
-                            MINIMAP_REACH_EUCLIDEAN - 1, rawPath == null || rawPath.isEmpty(), rawAnchorIndex);
+                            clickReach - 1, rawPath == null || rawPath.isEmpty(), rawAnchorIndex, minimapFirst);
                     boolean clicked = clickedTarget != null;
                     if (walkCancelledDiag(target, "processWalk:after-minimap-click", processWalkTail)) {
                         return WalkerState.EXIT;
@@ -3143,7 +3421,7 @@ public class Rs2Walker {
                         boolean routeRetryClicked = false;
                         if (routeClickStillUnanswered(target, before)) {
                             WorldPoint routeRetryTarget = clickMiniMapOrFallback(rawPath, b, before,
-                                    MINIMAP_REACH_EUCLIDEAN - 1, false, rawAnchorIndex);
+                                    ROUTE_STRIDE_EUCLIDEAN - 1, false, rawAnchorIndex, minimapFirst);
                             if (routeRetryTarget != null) {
                                 routeRetryClicked = true;
                                 hintRouteProgressIndex(path,
@@ -3282,7 +3560,9 @@ public class Rs2Walker {
                         }
                     }
 
-                    if (!alreadyInFinishZone && finalPlayerLoc != null && Rs2Tile.isTileReachable(finalTile) && finalPlayerLoc.distanceTo(finalTile) >= finishTh) {
+                    if (!alreadyInFinishZone && finalPlayerLoc != null && Rs2Tile.isTileReachable(finalTile) && finalPlayerLoc.distanceTo(finalTile) >= finishTh
+                            && !RouteFinishPolicy.alreadyHeadingToFinish(Rs2WalkerMovement.headingTile(), target, finishTh)
+                            && !finishZone.contains(Rs2WalkerMovement.headingTile())) {
                         final WorldPoint canvasClickWp = finalTile;
                         boolean finalClick;
                         if (rawPath != null && !rawPath.isEmpty()) {
@@ -3449,6 +3729,7 @@ public class Rs2Walker {
                 Rs2Player.getWorldLocation());
         WebWalkLog.tailExceeded(MAX_PROCESS_WALK_TAIL_ITERATIONS, target, currentTarget, routeState.interimTargetWp, routeState.stuckCount,
                 Rs2Player.getWorldLocation());
+        lastWalkExitReason = "tail-iterations-exceeded";
         return WalkerState.EXIT;
     }
 
@@ -3599,10 +3880,23 @@ public class Rs2Walker {
     }
 
 
+    /** A walk that was running when the player died is cancelled if it notices within this long. */
+    private static final long DEATH_CANCEL_WINDOW_MS = 30_000L;
+
+    /** A walk the caller starts after dying (back to the grave, say) began after the death and is left alone. */
+    static boolean diedDuringWalk(java.time.Instant diedAt, long walkStartedAtMs, long nowMs) {
+        return diedAt != null && diedAt.toEpochMilli() > walkStartedAtMs
+                && nowMs - diedAt.toEpochMilli() <= DEATH_CANCEL_WINDOW_MS;
+    }
+
     static boolean isWalkCancelled(WorldPoint target) {
         // The single choke point for stopping a walk: processWalk already consults it at every
         // checkpoint and inside the movement-wait predicates.
         if (InputArbiter.isHuman()) {
+            WorldPoint takeover = takeoverRouteFor(target, currentTarget);
+            if (takeover != null) {
+                humanCancelledTarget = takeover;
+            }
             return true;
         }
         WalkCompletionContext completion = walkCompletionContext.get();
@@ -3614,6 +3908,14 @@ public class Rs2Walker {
             return true;
         }
         WorldPoint activeTarget = currentTarget;
+        // The route was planned from where the player died; after the respawn it would be replanned from the
+        // respawn point back into whatever killed them. The caller decides whether to walk again.
+        if (target != null && target.equals(activeTarget) && diedDuringWalk(
+                net.runelite.client.plugins.microbot.util.death.Rs2Death.getLastDeathTime(),
+                routeState.walkSessionStartedAtMs, System.currentTimeMillis())) {
+            setTarget(null, "rs2walker:player-died");
+            return true;
+        }
         return target == null || activeTarget == null || !target.equals(activeTarget)
                 || Thread.currentThread().isInterrupted();
     }
@@ -3706,6 +4008,24 @@ public class Rs2Walker {
     }
 
     /**
+     * A random pixel inside the tile's minimap footprint (zoom = pixels per tile), not its exact
+     * centre: route selection keeps the tile on the route, so sideways randomness lives here.
+     *
+     * @param randomInclusive given (min, max), returns a value in [min, max]
+     */
+    static Point jitterInTile(Point centre, double minimapZoom, IntBinaryOperator randomInclusive,
+                              Predicate<Point> insideClip) {
+        // The tile footprint turns with the camera: a square offset must fit at 45 degrees too.
+        int halfSpan = Math.max(0, (int) Math.floor((minimapZoom - 1) / (2 * Math.sqrt(2))));
+        if (halfSpan == 0) {
+            return centre;
+        }
+        Point jittered = new Point(centre.getX() + randomInclusive.applyAsInt(-halfSpan, halfSpan),
+                centre.getY() + randomInclusive.applyAsInt(-halfSpan, halfSpan));
+        return insideClip.test(jittered) ? jittered : centre;
+    }
+
+    /**
      * Clicks {@code worldPoint} on the minimap at whatever zoom the user has. Zoom only moves the
      * trade-off between reach and pixel precision — zoomed IN shrinks clickable range (~16 tiles at
      * zoom 5, ~40 zoomed out), zoomed out shrinks pixels-per-tile — and every caller already has a
@@ -3719,6 +4039,11 @@ public class Rs2Walker {
         if (point == null) return false;
         if (!disableWalkerUpdate && !Rs2MiniMap.isPointInsideMinimap(point)) return false;
 
+        if (!disableWalkerUpdate && minimapFirstRouteClicks()) {
+            // Method refs, not lambdas: a new lambda here renumbers baselined guardrail entries below it.
+            point = jitterInTile(point, Microbot.getClient().getMinimapZoom(),
+                    Rs2Random::betweenInclusive, Rs2MiniMap::isPointInsideMinimap);
+        }
         Microbot.getMouse().click(point);
         alignCameraTowardWalkTarget(worldPoint);
         return true;
@@ -3745,11 +4070,23 @@ public class Rs2Walker {
                                                                     int maxEuclidean,
                                                                     int rawAnchorIndex,
                                                                     Predicate<WorldPoint> isCandidate) {
-        Map<WorldPoint, Integer> reachable = getClosestIndexReachableTiles(playerLoc);
+        int stepBudget = strideStepBudget(maxEuclidean);
+        Map<WorldPoint, Integer> reachable = getClosestIndexReachableTiles(playerLoc, stepBudget);
         WorldPoint selected = WalkerPathGeometry.findFurthestRawPathPointMatching(rawPath, playerLoc, maxEuclidean,
                 rawAnchorIndex, isCandidate, ROUTE_PROGRESS_FORWARD_SEARCH_TILES,
                 () -> getClosestTileIndex(rawPath, playerLoc),
-                reachable, CLOSEST_INDEX_REACHABLE_STEP_BUDGET);
+                reachable, stepBudget);
+        // A wide search can reach a tile past a shut gate by going round it, which the route-blocked gate
+        // cannot see. A click there walks the player away from the gate, so fall back to the ordinary reach.
+        if (stepBudget > CLOSEST_INDEX_REACHABLE_STEP_BUDGET && selected != null) {
+            int routeSteps = rawPath.indexOf(selected) - getClosestTileIndex(rawPath, playerLoc);
+            if (!strideFollowsRoute(reachable.get(selected), routeSteps)) {
+                WebWalkLog.spInfo("route_stride_detour | to={} player={} gameSteps={} routeSteps={} — using ordinary reach",
+                        compactWorldPoint(selected), compactWorldPoint(playerLoc), reachable.get(selected), routeSteps);
+                return findFurthestRawPathPointMatchingGated(rawPath, playerLoc, ZOOMED_OUT_MINIMAP_REACH_CAP,
+                        rawAnchorIndex, isCandidate);
+            }
+        }
         // Output-side net: whatever path the scan took (stale anchor, player-anchored retry, a fold the
         // along-route gate could not vouch for), a selected tile that is Euclidean-NEAR the player yet
         // absent from the player-origin BFS is on the far side of a wall/door — clicking it walks the
@@ -3760,7 +4097,7 @@ public class Rs2Walker {
         if (selected != null && reachable != null && !reachable.isEmpty()
                 && !reachable.containsKey(selected)
                 && playerLoc != null
-                && playerLoc.distanceTo2D(selected) <= CLOSEST_INDEX_REACHABLE_STEP_BUDGET - 2) {
+                && playerLoc.distanceTo2D(selected) <= stepBudget - 2) {
             WebWalkLog.spInfo("route_click_walled | to={} player={} anchorIdx={} — refused, falling back",
                     compactWorldPoint(selected), compactWorldPoint(playerLoc), rawAnchorIndex);
             learnWalledRouteEdge(rawPath, playerLoc, reachable);
@@ -3868,6 +4205,12 @@ public class Rs2Walker {
         if (routeArrivalSatisfied(playerLoc, target, path, configuredDistance)) {
             return false;
         }
+        WorldPoint routeEnd = path.get(path.size() - 1);
+        // Recovery clicks stay: a stuck player can hold a destination it will never reach.
+        if (!markRecoveryCooldown && RouteFinishPolicy.alreadyHeadingToFinish(Rs2WalkerMovement.headingTile(), target,
+                tightFinishThreshold(target, routeEnd, configuredDistance))) {
+            return false;
+        }
         int targetIdx = stabilizeRouteProgressIndex(path, getClosestTileIndex(path, playerLoc), target, playerLoc);
         int startIdx = Math.max(0, targetIdx);
         int[] routeSmoothedToRaw = mapSmoothedToRaw(path, rawPath);
@@ -3877,7 +4220,11 @@ public class Rs2Walker {
         // interim continuation clicks previously had their own walkable-only selection, so which
         // policy applied depended on which path happened to fire (timing-dependent, e.g. a slow
         // pathfinder makes the idle nudge issue the first click instead of the main loop).
-        WorldPoint clickTarget = selectRouteClickTarget(rawPath, playerLoc, maxEuclidean, rawAnchorIndex);
+        // Interim continuation is the steady-state route click; recovery and idle-nudge clicks keep the old policy.
+        boolean steadyRouteClick = !markRecoveryCooldown;
+        // Selection and click mode follow the setting; the finish rules (heading check, route-end snap) do not.
+        boolean minimapFirstClick = steadyRouteClick && minimapFirstRouteClicks();
+        WorldPoint clickTarget = selectRouteClickTarget(rawPath, playerLoc, maxEuclidean, rawAnchorIndex, minimapFirstClick);
         if (clickTarget == null) {
 			int clickableIdx = RouteRecovery.findFurthestForwardClickableIndex(path, startIdx, playerLoc,
 					Rs2PathApi::hasCatalogTransportOrigin,
@@ -3912,6 +4259,11 @@ public class Rs2Walker {
         WorldPoint clickedTarget = null;
         if (clickTarget != null && !clickTarget.equals(playerLoc)) {
             clickTarget = RouteRecovery.clampToEuclideanRadius(playerLoc, clickTarget, maxEuclidean - 1);
+            WorldPoint snapped = RouteFinishPolicy.snapToRouteEnd(clickTarget, routeEnd);
+            if (steadyRouteClick && !snapped.equals(clickTarget) && Rs2Tile.isTileReachable(snapped)) {
+                clickTarget = snapped;
+                targetIdx = path.size() - 1;
+            }
             // The finish needs scene precision, not minimap reach. A minimap tile is a few pixels
             // wide, so a click at the goal from 1-2 tiles out routinely quantizes onto a neighbour —
             // measured as the last-tile dance (1784,3559 -> 1786,3559 -> 1784,3560 around a
@@ -3924,7 +4276,7 @@ public class Rs2Walker {
                 clicked = true;
             } else {
                 clickedTarget = clickMiniMapOrFallback(rawPath, clickTarget, playerLoc,
-                        maxEuclidean - 1, rawPath == null || rawPath.isEmpty(), rawAnchorIndex);
+                        maxEuclidean - 1, rawPath == null || rawPath.isEmpty(), rawAnchorIndex, minimapFirstClick);
                 clicked = clickedTarget != null;
             }
         }
@@ -5955,7 +6307,21 @@ public class Rs2Walker {
     private static final AtomicInteger reachableBfsCalls = new AtomicInteger();
     private static final AtomicLong reachableBfsMillis = new AtomicLong();
 
+    /** The reach an ordinary click always had keeps the original search; only a longer stride widens it. */
+    static int strideStepBudget(int reach) {
+        return reach > ZOOMED_OUT_MINIMAP_REACH_CAP ? ROUTE_STRIDE_STEP_BUDGET : CLOSEST_INDEX_REACHABLE_STEP_BUDGET;
+    }
+
+    /** The game walks the shortest way, so a stride is only on the route if that is about as long as the route. */
+    static boolean strideFollowsRoute(Integer gameSteps, int routeSteps) {
+        return gameSteps != null && routeSteps > 0 && gameSteps <= routeSteps + ROUTE_STRIDE_DETOUR_SLACK_STEPS;
+    }
+
     static HashMap<WorldPoint, Integer> getClosestIndexReachableTiles(WorldPoint playerLoc) {
+        return getClosestIndexReachableTiles(playerLoc, CLOSEST_INDEX_REACHABLE_STEP_BUDGET);
+    }
+
+    private static HashMap<WorldPoint, Integer> getClosestIndexReachableTiles(WorldPoint playerLoc, int stepBudget) {
         if (playerLoc == null) {
             return new HashMap<>();
         }
@@ -5964,7 +6330,7 @@ public class Rs2Walker {
         reachableBfsCalls.incrementAndGet();
         try {
             tiles = Rs2Tile.getReachableTilesFromTile(
-                    playerLoc, CLOSEST_INDEX_REACHABLE_STEP_BUDGET);
+                    playerLoc, stepBudget);
         } catch (RuntimeException failure) {
             if (!isClientThreadReadTimeout(failure)) {
                 throw failure;
@@ -5972,7 +6338,7 @@ public class Rs2Walker {
             reachableBfsMillis.addAndGet(System.currentTimeMillis() - bfsStartedAt);
             WebWalkLog.spInfo("client_thread_timeout_fallback | op=closest_route_index");
             return nearbyTilesIgnoringCollision(
-                    playerLoc, CLOSEST_INDEX_REACHABLE_STEP_BUDGET);
+                    playerLoc, stepBudget);
         }
         reachableBfsMillis.addAndGet(System.currentTimeMillis() - bfsStartedAt);
 
@@ -5980,7 +6346,7 @@ public class Rs2Walker {
         // anchored by distance instead of repeatedly recalculating an empty reachable set.
         if (tiles.isEmpty()) {
             tiles = nearbyTilesIgnoringCollision(
-                    playerLoc, CLOSEST_INDEX_REACHABLE_STEP_BUDGET);
+                    playerLoc, stepBudget);
         }
         return tiles;
     }
@@ -6219,7 +6585,64 @@ public class Rs2Walker {
 			testRecoveryReplanRequests.set(0);
 			return false;
 		}
-		return testRecoveryReplanRequests.getAndUpdate(value -> Math.max(0, value - 1)) > 0;
+		boolean consumed = testRecoveryReplanRequests.getAndUpdate(value -> Math.max(0, value - 1)) > 0;
+		if (consumed)
+		{
+			WebWalkLog.spDebug("test_recovery_replan | target={}", currentTarget);
+		}
+		return consumed;
+	}
+
+	static final long STALE_REPLAN_RETRY_MS = 5_000L;
+	private static long staleReplanGeneration = -1L;
+	private static long staleReplanAtMs;
+
+	/**
+	 * setTarget and recalculatePath replan on another thread, so the stale route stays readable for a
+	 * few ticks; ask once per route, and again only if that replan never replaced it.
+	 */
+	static synchronized boolean claimStaleReplan(long routeGeneration, long nowMs)
+	{
+		if (routeGeneration == staleReplanGeneration && nowMs - staleReplanAtMs < STALE_REPLAN_RETRY_MS)
+		{
+			return false;
+		}
+		staleReplanGeneration = routeGeneration;
+		staleReplanAtMs = nowMs;
+		return true;
+	}
+
+	/**
+	 * A blocking walk planned before a withdrawal landed (withdraw, then walkTo at once) replans once
+	 * the item shows up. Items used up on the way (a teleport tab) do not replan.
+	 */
+	private static boolean transportItemGainedSincePlanned(WorldPoint target, Rs2ActiveRouteStatus routeStatus)
+	{
+		long routeGeneration = routeStatus.getGeneration();
+		long now = System.currentTimeMillis();
+		// Not while loading (a refresh then skips the stamp, so each replan would see the old one), and
+		// not every pass: with an empty inventory each read waits on the client thread.
+		if (!Microbot.isLoggedIn() || !gainCheckDue(now)
+				|| !Rs2PathApi.hasActiveRouteGainedTransportItems(routeGeneration)
+				|| !claimStaleReplan(routeGeneration, now))
+		{
+			return false;
+		}
+		WebWalkLog.spInfo("stale_route_replan | target={} source=processWalk reason=item-gained", compactWorldPoint(target));
+		return true;
+	}
+
+	static final long GAIN_CHECK_INTERVAL_MS = 1_200L;
+	static long lastGainCheckAtMs = Long.MIN_VALUE / 2;
+
+	static synchronized boolean gainCheckDue(long nowMs)
+	{
+		if (nowMs - lastGainCheckAtMs < GAIN_CHECK_INTERVAL_MS)
+		{
+			return false;
+		}
+		lastGainCheckAtMs = nowMs;
+		return true;
 	}
 
     private static void recalculatePathForRecovery() {
@@ -6263,6 +6686,11 @@ public class Rs2Walker {
         WorldPoint to = attempted == null ? routeState.walledDoorEdgeTo : attempted.to;
         long claimedAtMs = attempted == null ? routeState.walledDoorEdgeAtMs : attempted.attemptedAtMs;
         long maxAgeMs = attempted == null ? WalledDoorClaimPolicy.FRESH_MS : ACTIVE_DOOR_EDGE_CLAIM_MS;
+        if (doorAttemptLedger.isStruckOut(from, to)) {
+            doorAttemptLedger.clearLatestAttempt();
+            clearWalledDoorClaim();
+            return null;
+        }
         WalledDoorClaimPolicy.Decision decision = WalledDoorClaimPolicy.decide(
                 from, to, claimedAtMs, now, playerLoc, Rs2Player.isMoving(),
                 from != null && Rs2Tile.isTileReachable(from), maxAgeMs);
@@ -7734,12 +8162,122 @@ public class Rs2Walker {
             }
         }
         try {
-			return withShadowExecutionEvidence(
+			return walkResumingAfterTakeover(
 					() -> walkWithBankedTransportsAndStateLocked(
 							target, distance, forceBanking));
         } finally {
+            clearStatusIfOutermost();
             walkerLock.unlock();
         }
+    }
+
+    /**
+     * The user taking the mouse stops a walk at its next checkpoint. Keep the route, and once they have
+     * been idle long enough for the arbiter to hand control back, walk it again. Clearing the route or
+     * setting a new one while waiting ends the walk as before. Each attempt records its own shadow evidence.
+     */
+    static WalkerState walkResumingAfterTakeover(Supplier<WalkerState> walk) {
+        return walkResumingAfterTakeover(walk, InputArbiter::isHuman, Rs2Walker::isUserInterfaceOpen);
+    }
+
+    static WalkerState walkResumingAfterTakeover(Supplier<WalkerState> walk, BooleanSupplier human,
+                                                 BooleanSupplier userInterfaceOpen) {
+        try {
+            return walkResumingAfterTakeoverLoop(walk, human, userInterfaceOpen);
+        } finally {
+            if (walkerLock.getHoldCount() <= 1) {
+                setResumingAfterTakeover(false);
+            }
+            clearTakeoverMarkerIfOutermost();
+        }
+    }
+
+    /**
+     * A stale marker would stop a later failed direct walk from clearing its route. A nested walk must
+     * not clear it, or the walk that called it loses its takeover.
+     */
+    static void clearTakeoverMarkerIfOutermost() {
+        if (walkerLock.getHoldCount() <= 1) {
+            humanCancelledTarget = null;
+        }
+    }
+
+    private static WalkerState walkResumingAfterTakeoverLoop(Supplier<WalkerState> walk, BooleanSupplier human,
+                                                            BooleanSupplier userInterfaceOpen) {
+        while (true) {
+            humanCancelledTarget = null;
+            WalkerState state = withShadowExecutionEvidence(walk);
+            WorldPoint routeAtTakeover = humanCancelledTarget;
+            // Only the outermost walk resumes: waiting releases every hold, the outer walk's mid-step too.
+            if (!shouldResumeAfterTakeover(state, routeAtTakeover, currentTarget) || walkerLock.getHoldCount() > 1) {
+                return state;
+            }
+            long waitStartMs = System.currentTimeMillis();
+            boolean resume = awaitTakeoverEndReleasingLock(human, () -> currentTarget, userInterfaceOpen,
+                    routeAtTakeover, TAKEOVER_RESUME_MAX_WAIT_MS);
+            if (Thread.currentThread().isInterrupted()) {
+                return state;
+            }
+            long waitedMs = System.currentTimeMillis() - waitStartMs;
+            if (!resume) {
+                WebWalkLog.spInfo("takeover_resume | skipped target={} waitedMs={} reason={}",
+                        compactWorldPoint(routeAtTakeover), waitedMs,
+                        human.getAsBoolean() ? "still-human"
+                                : !Objects.equals(currentTarget, routeAtTakeover) ? "route-changed"
+                                : "user-interface-open");
+                return state;
+            }
+            setResumingAfterTakeover(true);
+            WebWalkLog.spInfo("takeover_resume | target={} waitedMs={}", compactWorldPoint(routeAtTakeover), waitedMs);
+        }
+    }
+
+    /**
+     * Waits for the user to go idle without holding {@link #walkerLock}, so another walk request can
+     * take over meanwhile; a route it replaces ends this walk instead of resuming it.
+     */
+    static boolean awaitTakeoverEndReleasingLock(BooleanSupplier human, Supplier<WorldPoint> activeRoute,
+                                                 BooleanSupplier userInterfaceOpen,
+                                                 WorldPoint routeAtTakeover, long maxWaitMs) {
+        boolean[] idle = {false};
+        // shortcut: getting the lock back ignores interrupts, so a script stopped while another thread's
+        // walk holds it stays blocked until that walk ends; make the re-lock interruptible if that bites.
+        runWithWalkerLockReleased(() -> {
+            try {
+                idle[0] = awaitTakeoverEnd(human, activeRoute, routeAtTakeover, maxWaitMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        // Checked again now the lock is back: another walk may have held it and replaced the route since.
+        return idle[0] && !human.getAsBoolean() && Objects.equals(activeRoute.get(), routeAtTakeover)
+                && !userInterfaceOpen.getAsBoolean();
+    }
+
+    /** Not sleepUntil: every sleepUntil returns early while a human is active. */
+    static boolean awaitTakeoverEnd(BooleanSupplier human, Supplier<WorldPoint> activeRoute,
+                                    WorldPoint routeAtTakeover, long maxWaitMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + maxWaitMs;
+        while (human.getAsBoolean() && Objects.equals(activeRoute.get(), routeAtTakeover)
+                && System.currentTimeMillis() < deadline) {
+            Thread.sleep(100);
+        }
+        return !human.getAsBoolean() && Objects.equals(activeRoute.get(), routeAtTakeover);
+    }
+
+    /** A checkpoint records a takeover only for its own walk: a route set by another walk is not ours to resume. */
+    static WorldPoint takeoverRouteFor(WorldPoint checkpointTarget, WorldPoint activeRoute) {
+        return checkpointTarget != null && checkpointTarget.equals(activeRoute) ? checkpointTarget : null;
+    }
+
+    /** A direct walk the user stopped keeps its route so it can resume; any other failure clears it. */
+    static boolean shouldClearRouteAfterDirectWalk(WalkerState state, boolean stoppedForUser) {
+        return state != WalkerState.ARRIVED && state != WalkerState.MOVING && !stoppedForUser;
+    }
+
+    /** Only a walk the user interrupted, whose route is still the one they left set, resumes. */
+    static boolean shouldResumeAfterTakeover(WalkerState state, WorldPoint routeAtTakeover, WorldPoint activeRoute) {
+        return state == WalkerState.EXIT && routeAtTakeover != null && routeAtTakeover.equals(activeRoute);
     }
 
     private static WalkerState walkWithBankedTransportsAndStateLocked(WorldPoint target, int distance, boolean forceBanking) {
@@ -7806,15 +8344,23 @@ public class Rs2Walker {
         TransportRouteAnalysis comparison = Rs2WalkerBankingPlanner.compareRoutes(null, target, directProbe);
         WebWalkLog.tmark("compare_done", System.currentTimeMillis() - compareStartedAt, target, pl,
                 "direct=" + comparison.getDirectDistance() + " bank=" + comparison.getBankingRouteDistance());
+        // 2026-11-11 and -12, Fossil Island: 32s and 33s of silence between compare_done and walk_start, both
+        // on the "direct despite missing items" branch. These marks name the stage on the next slow run.
+        long planStageAt = System.currentTimeMillis();
         List<Rs2TransportEdge> bankRouteTransports =
                 Rs2WalkerBankingPlanner.getRequiredTransportEdgesFromBank(comparison);
+        long edgesMs = System.currentTimeMillis() - planStageAt;
         List<Rs2TransportEdge> missingTransports = getMissingTransportEdges(bankRouteTransports);
+        long missingMs = System.currentTimeMillis() - planStageAt - edgesMs;
 
         // A fare may be affordable for each edge separately but not for the whole route.
         // Plan the loadout from every selected edge so carried currency is counted only once.
         Rs2TransportLoadout transportLoadout = Rs2WalkerBankingPlanner.getMissingTransportEdgeLoadout(
                 bankRouteTransports, comparison.getTransportEdgesToBank());
         Map<Integer, Integer> missingItemsWithQuantities = transportLoadout.getWithdrawals();
+        WebWalkLog.tmark("bank_plan_done", System.currentTimeMillis() - planStageAt, target, pl,
+                "edges=" + edgesMs + "ms missing=" + missingMs + "ms loadout="
+                        + (System.currentTimeMillis() - planStageAt - edgesMs - missingMs) + "ms n=" + bankRouteTransports.size());
         if (!missingTransports.isEmpty()) {
             WebWalkLog.bankWalkDebug("missing_items nTrans={} to={} missingKinds={} equipKinds={} satisfiable={}",
                     missingTransports.size(), target, missingItemsWithQuantities.size(),
@@ -7832,7 +8378,9 @@ public class Rs2Walker {
                 WebWalkLog.bankWalkDebug("arrived goal={}", target);
             } else if (state != WalkerState.MOVING) {
                 WebWalkLog.bankWalkFailed(target, state);
-                setTarget(null, "rs2walker:walkWithBankedTransports:direct-walk-failed");
+                if (shouldClearRouteAfterDirectWalk(state, humanCancelledTarget != null)) {
+                    setTarget(null, "rs2walker:walkWithBankedTransports:direct-walk-failed");
+                }
             }
             return state;
         } else {
@@ -8125,6 +8673,27 @@ public class Rs2Walker {
         return prepared ? walkWithStateInternal(finalTarget, distance) : WalkerState.EXIT;
     }
 
+    /**
+     * A bank, its PIN pad or the world map open when a takeover ends is the user's; resuming would close
+     * it under them. Reads only: Rs2Bank.isOpen() types the profile's PIN into a pad it finds.
+     */
+    static boolean isUserInterfaceOpen() {
+        // 12,1: the widget Rs2Bank.isOpen() checks after its PIN step.
+        return Rs2Widget.isWidgetVisible(12, 1) || Rs2Bank.isBankPinWidgetVisible()
+                || Rs2Widget.isWidgetVisible(InterfaceID.Worldmap.CLOSE);
+    }
+
+    /** "Minimap-first route clicks" (default off): off keeps upstream's route-click selection and route camera. */
+    public static boolean minimapFirstRouteClicks() {
+        ShortestPathConfig current = config;
+        return current != null && current.minimapFirstRouteClicks();
+    }
+
+    /** The main route click's reach: the minimap-first stride, or the caller's normal reach when off. */
+    static int mainRouteClickReach(int normalReach) {
+        return minimapFirstRouteClicks() ? routeStrideReach() : normalReach;
+    }
+
     public static boolean closeWorldMap() {
         if (!Rs2Widget.isWidgetVisible(InterfaceID.Worldmap.CLOSE)) return false;
         Widget closeButton = Rs2Widget.getWidget(InterfaceID.Worldmap.CLOSE);
@@ -8296,8 +8865,10 @@ public class Rs2Walker {
             long now = System.nanoTime();
             int worldAngle = Math.floorMod((int) Math.round(Math.toDegrees(Math.atan2(
                     walkTarget.getY() - playerLoc.getY(), walkTarget.getX() - playerLoc.getX()))), 360);
+            // Upstream's pitch variation, kept for minimap-first off; minimap-first turns the yaw only.
+            boolean varyPitch = !minimapFirstRouteClicks();
             // Rs2Camera returns legacy pitch units (128-383), not degrees.
-            int startPitch = Rs2Camera.getPitch();
+            int startPitch = varyPitch ? Rs2Camera.getPitch() : 0;
             boolean varyView = nextRouteCameraVariationAtNanos == 0L || now >= nextRouteCameraVariationAtNanos;
             int distance = playerLoc.distanceTo2D(walkTarget);
             long sinceLastTurn = lastRouteCameraAlignAtNanos == 0L ? -1L : now - lastRouteCameraAlignAtNanos;
@@ -8318,11 +8889,13 @@ public class Rs2Walker {
             if (varyView) {
                 java.util.concurrent.ThreadLocalRandom random = java.util.concurrent.ThreadLocalRandom.current();
                 routeCameraYawOffsetDegrees = random.nextInt(-12, 13);
-                // Use intermediate inclinations without returning to the overhead view.
-                do {
-                    routeCameraPitch = random.nextInt(210, 326);
-                } while (Math.abs(routeCameraPitch - startPitch) < 24);
-                WebWalkLog.spDebug("route_camera_pitch | from={} target={}", startPitch, routeCameraPitch);
+                if (varyPitch) {
+                    // Use intermediate inclinations without returning to the overhead view.
+                    do {
+                        routeCameraPitch = random.nextInt(210, 326);
+                    } while (Math.abs(routeCameraPitch - startPitch) < 24);
+                    WebWalkLog.spDebug("route_camera_pitch | from={} target={}", startPitch, routeCameraPitch);
+                }
                 nextRouteCameraVariationAtNanos = now + random.nextLong(5_000_000_000L, 10_000_000_001L);
             }
             int viewAngle = Math.floorMod(worldAngle + routeCameraYawOffsetDegrees, 360);
@@ -8352,7 +8925,7 @@ public class Rs2Walker {
                             routeCameraYawKey = yawDirection > 0 ? java.awt.event.KeyEvent.VK_LEFT : java.awt.event.KeyEvent.VK_RIGHT;
                             Rs2Keyboard.keyHold(routeCameraYawKey);
                         }
-                        if (Math.abs(pitchTarget - Rs2Camera.getPitch()) > 4) {
+                        if (varyPitch && Math.abs(pitchTarget - Rs2Camera.getPitch()) > 4) {
                             routeCameraPitchKey = pitchDirection > 0 ? java.awt.event.KeyEvent.VK_UP : java.awt.event.KeyEvent.VK_DOWN;
                             Rs2Keyboard.keyHold(routeCameraPitchKey);
                         }
@@ -8362,12 +8935,14 @@ public class Rs2Walker {
                         Rs2Keyboard.keyRelease(routeCameraYawKey);
                         routeCameraYawKey = 0;
                     }
-                    int pitchRemaining = pitchTarget - Rs2Camera.getPitch();
-                    if (routeCameraPitchKey != 0 && (Math.abs(pitchRemaining) <= 4 || Integer.signum(pitchRemaining) != pitchDirection)) {
-                        WebWalkLog.spDebug("route_camera_pitch_reached | actual={} target={}",
-                                Rs2Camera.getPitch(), pitchTarget);
-                        Rs2Keyboard.keyRelease(routeCameraPitchKey);
-                        routeCameraPitchKey = 0;
+                    if (routeCameraPitchKey != 0) {
+                        int pitchRemaining = pitchTarget - Rs2Camera.getPitch();
+                        if (Math.abs(pitchRemaining) <= 4 || Integer.signum(pitchRemaining) != pitchDirection) {
+                            WebWalkLog.spDebug("route_camera_pitch_reached | actual={} target={}",
+                                    Rs2Camera.getPitch(), pitchTarget);
+                            Rs2Keyboard.keyRelease(routeCameraPitchKey);
+                            routeCameraPitchKey = 0;
+                        }
                     }
                     return routeCameraYawKey == 0 && routeCameraPitchKey == 0;
                 } catch (RuntimeException e) {

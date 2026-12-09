@@ -162,13 +162,11 @@ public class ScriptErrorReporter extends UnsynchronizedAppenderBase<ILoggingEven
 				.collect(Collectors.joining("|"));
 
 		JsonObject described = remember(event, root, frames, fingerprint);
+		// always: the Sessions view keeps its alerts on this machine; the reporter sends to the cloud only when linked
+		clientAlertReporter.onScriptError(event.getLoggerName(), frames, alertMessage(event, root));
 		if (isDisabled())
 		{
 			return;
-		}
-		if (clientAlertReporter.isActive())
-		{
-			clientAlertReporter.onScriptError(event.getLoggerName(), frames, alertMessage(event, root));
 		}
 		synchronized (pending)
 		{

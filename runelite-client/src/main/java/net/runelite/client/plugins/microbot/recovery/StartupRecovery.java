@@ -161,7 +161,8 @@ public final class StartupRecovery
 		{
 			mode = Mode.REQUESTED;
 		}
-		else if (previous.isSessionOpen() && !previous.isSafeModeSession() && promptEnabled && prompter != null)
+		// With no failure recorded and no external plugin running, safe mode has nothing to turn off: only log it.
+		else if (previous.isSessionOpen() && worthAsking(previous) && !previous.isSafeModeSession() && promptEnabled && prompter != null)
 		{
 			List<String> suspects = suspects(previous);
 			Choice choice = ask(prompter, suspects);
@@ -186,6 +187,12 @@ public final class StartupRecovery
 		write(GSON.toJson(state));
 		log.info("Startup recovery: mode={}, previous session closed normally={}", mode, !previous.isSessionOpen());
 		return mode;
+	}
+
+	private static boolean worthAsking(RecoveryState previous)
+	{
+		return previous.getStartupError() != null || previous.getStartingPlugin() != null
+			|| !previous.getFailures().isEmpty() || !previous.getActivePlugins().isEmpty();
 	}
 
 	static List<String> configKeys(RecoveryState previous, List<String> suspects)

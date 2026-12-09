@@ -1,6 +1,8 @@
 package net.runelite.client.plugins.microbot;
 
 import java.util.concurrent.Callable;
+import java.util.concurrent.Future;
+import java.util.concurrent.RunnableScheduledFuture;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadFactory;
@@ -10,16 +12,18 @@ import java.util.concurrent.TimeUnit;
 final class ScriptScheduledExecutor extends ScheduledThreadPoolExecutor
 {
 	private final Runnable beforePeriodicSchedule;
+	private final Runnable afterLastPass;
 
 	ScriptScheduledExecutor(int threads, ThreadFactory threadFactory)
 	{
-		this(threads, threadFactory, () -> { });
+		this(threads, threadFactory, () -> { }, () -> { });
 	}
 
-	ScriptScheduledExecutor(int threads, ThreadFactory threadFactory, Runnable beforePeriodicSchedule)
+	ScriptScheduledExecutor(int threads, ThreadFactory threadFactory, Runnable beforePeriodicSchedule, Runnable afterLastPass)
 	{
 		super(threads, threadFactory);
 		this.beforePeriodicSchedule = beforePeriodicSchedule;
+		this.afterLastPass = afterLastPass;
 		// Match the upstream executor policy: idle script threads must not stay
 		// alive for the lifetime of the client.
 		setKeepAliveTime(Script.EXECUTOR_KEEP_ALIVE_SECONDS, TimeUnit.SECONDS);
@@ -81,5 +85,17 @@ final class ScriptScheduledExecutor extends ScheduledThreadPoolExecutor
 			if (!ScriptPauseController.awaitResume()) throw new InterruptedException("Script cancelled while paused");
 			return command.call();
 		}, delay, unit);
+	}
+
+	@Override
+	protected void afterExecute(Runnable task, Throwable failure)
+	{
+		super.afterExecute(task, failure);
+		// a periodic task is only done once it was cancelled or threw
+		if (task instanceof RunnableScheduledFuture
+			&& (((RunnableScheduledFuture<?>) task).isPeriodic() ? ((Future<?>) task).isDone() : ((Future<?>) task).isCancelled()))
+		{
+			afterLastPass.run();
+		}
 	}
 }

@@ -164,27 +164,8 @@ public class MicrobotPluginManager {
         try {
             List<MicrobotPluginManifest> manifests = microbotPluginClient.downloadManifest();
             Map<String, MicrobotPluginManifest> next = new HashMap<>(manifests.size());
-
-            com.google.gson.JsonArray allReleases = null;
-            try {
-                allReleases = microbotPluginClient.fetchAllReleases();
-                log.debug("Fetched {} releases from GitHub", allReleases.size());
-            } catch (IOException ex) {
-                log.warn("Failed to fetch GitHub releases: {}", ex.getMessage());
-                log.debug("Releases fetch error", ex);
-            }
-
             for (MicrobotPluginManifest m : manifests) {
                 next.put(m.getInternalName(), m);
-                if (allReleases != null) {
-                    try {
-                        List<String> versions = microbotPluginClient.parseVersionsFromReleases(m, allReleases);
-                        m.setAvailableVersions(versions);
-                    } catch (IOException ex) {
-                        log.warn("Failed to parse available versions for {}: {}", m.getInternalName(), ex.getMessage());
-                        log.debug("Version parse error", ex);
-                    }
-                }
             }
             boolean changed = !next.keySet().equals(manifestMap.keySet())
                     || next.entrySet().stream().anyMatch(e -> {
@@ -196,12 +177,35 @@ public class MicrobotPluginManager {
                 manifestMap.putAll(next);
                 log.info("Loaded {} plugin manifests.", manifestMap.size());
                 eventBus.post(new ExternalPluginsChanged());
+                fillAvailableVersionsLater(manifestMap.values());
             } else {
                 log.debug("Plugin manifests unchanged ({} entries), skipping event.", manifestMap.size());
+                if (manifestMap.values().stream().anyMatch(m -> m.getAvailableVersions().isEmpty())) {
+                    fillAvailableVersionsLater(manifestMap.values());
+                }
             }
         } catch (Exception e) {
             log.error("Failed to fetch plugin manifests", e);
         }
+    }
+
+    /**
+     * Fills each manifest's available versions from the GitHub releases in the background. They only feed the
+     * Plugin Hub version picker and agent-server installs, which both work with an empty list until this lands.
+     */
+    private void fillAvailableVersionsLater(Collection<MicrobotPluginManifest> manifests) {
+        List<MicrobotPluginManifest> targets = new ArrayList<>(manifests);
+        microbotPluginClient.fetchAllReleasesAsync(releases -> {
+            log.debug("Fetched {} releases from GitHub", releases.size());
+            for (MicrobotPluginManifest m : targets) {
+                try {
+                    m.setAvailableVersions(microbotPluginClient.parseVersionsFromReleases(m, releases));
+                } catch (IOException ex) {
+                    log.warn("Failed to parse available versions for {}: {}", m.getInternalName(), ex.getMessage());
+                    log.debug("Version parse error", ex);
+                }
+            }
+        });
     }
 
     public Map<String, MicrobotPluginManifest> getManifestMap() {

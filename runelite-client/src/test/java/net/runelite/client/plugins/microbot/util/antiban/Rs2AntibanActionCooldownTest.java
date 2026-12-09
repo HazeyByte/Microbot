@@ -151,7 +151,8 @@ public class Rs2AntibanActionCooldownTest {
 				assertFalse(Microbot.pauseAllScripts.get());
 			}
 
-			microbot.verify(() -> Microbot.showMessage(anyString()), times(1));
+			microbot.verify(() -> Microbot.log(anyString(), org.mockito.ArgumentMatchers.eq(org.slf4j.event.Level.WARN)), times(1));
+			microbot.verify(() -> Microbot.showMessage(anyString()), times(0));
 		} finally {
 			Microbot.pauseAllScripts.set(false);
 		}

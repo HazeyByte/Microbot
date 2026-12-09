@@ -141,6 +141,8 @@ public final class WalkerRouteState {
     public volatile WorldPoint requestedGoal = null;
     /** Sealed-goal rim retargets consumed this walk; bounds the chain (a rim tile can itself probe sealed). */
     public volatile int sealedRimRetargets = 0;
+    /** A route reached the requested goal this walk, so a later seal came from something learned en route. */
+    public volatile boolean requestedGoalRouted = false;
 
     // ---- door interaction (D3 slice 4: settle window, raw-scan focus, pass budget and the global
     // cooldown migrated to DoorAttemptLedger; the diagnostics timestamps below remain). ----

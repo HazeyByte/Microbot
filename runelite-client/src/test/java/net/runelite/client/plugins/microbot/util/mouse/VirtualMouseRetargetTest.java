@@ -115,4 +115,69 @@ public class VirtualMouseRetargetTest {
         assertSame(current, VirtualMouse.retarget(new Rectangle(200, 560, 100, 100), current));
         verify(naturalMouse, never()).moveTo(anyInt(), anyInt());
     }
+
+    // Ground tiles slide under the pointer while the player runs: the camera follows the player, so the
+    // pixel chosen before the mouse moved is on another tile by the time it arrives.
+
+    @Test
+    public void walkClickKeepsItsPointWhenTheTileHasNotMoved() {
+        Point aimed = new Point(400, 300);
+        assertSame(aimed, VirtualMouse.reaimedWalkPoint(aimed, new Point(401, 301)));
+    }
+
+    @Test
+    public void walkClickFollowsATileThatMoved() {
+        Point live = new Point(430, 310);
+        assertSame(live, VirtualMouse.reaimedWalkPoint(new Point(400, 300), live));
+    }
+
+    @Test
+    public void walkClickKeepsItsPointWhenTheTileLeftTheScreen() {
+        Point aimed = new Point(400, 300);
+        assertSame(aimed, VirtualMouse.reaimedWalkPoint(aimed, null));
+    }
+
+    @Test
+    public void reaimMovesTheMouseAndTheMenuEntryToTheTile() {
+        net.runelite.api.coords.WorldPoint tile = new net.runelite.api.coords.WorldPoint(3212, 3424, 0);
+        net.runelite.client.plugins.microbot.util.menu.NewMenuEntry entry =
+                new net.runelite.client.plugins.microbot.util.menu.NewMenuEntry()
+                        .param0(400).param1(300).walkAim(tile, wp -> new Point(430, 310));
+
+        Point result = VirtualMouse.reaimWalk(entry, new Point(400, 300));
+
+        org.junit.Assert.assertEquals(new Point(430, 310), result);
+        org.junit.Assert.assertEquals(430, entry.getParam0());
+        org.junit.Assert.assertEquals(310, entry.getParam1());
+        verify(naturalMouse).moveTo(430, 310);
+    }
+
+    @Test
+    public void reaimLeavesAnEntryWithNoTileAlone() {
+        net.runelite.client.plugins.microbot.util.menu.NewMenuEntry entry =
+                new net.runelite.client.plugins.microbot.util.menu.NewMenuEntry().param0(400).param1(300);
+        Point aimed = new Point(400, 300);
+
+        assertSame(aimed, VirtualMouse.reaimWalk(entry, aimed));
+        verify(naturalMouse, never()).moveTo(anyInt(), anyInt());
+    }
+
+    @Test
+    public void everyEntryClickReAimsItsWalkTile() throws java.io.IOException {
+        boolean[] called = {false};
+        try (java.io.InputStream in = VirtualMouse.class.getResourceAsStream("VirtualMouse.class")) {
+            new org.objectweb.asm.ClassReader(in.readAllBytes()).accept(new org.objectweb.asm.ClassVisitor(org.objectweb.asm.Opcodes.ASM9) {
+                @Override
+                public org.objectweb.asm.MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                    return new org.objectweb.asm.MethodVisitor(org.objectweb.asm.Opcodes.ASM9) {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String method, String desc, boolean itf) {
+                            called[0] |= "reaimWalk".equals(method);
+                        }
+                    };
+                }
+            }, 0);
+        }
+        assertTrue("click must re-aim a walk tile after the mouse moves", called[0]);
+    }
 }

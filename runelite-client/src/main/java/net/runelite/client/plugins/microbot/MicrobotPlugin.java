@@ -1,5 +1,11 @@
 package net.runelite.client.plugins.microbot;
 
+import net.runelite.client.plugins.microbot.agentserver.ClientLogTail;
+import net.runelite.client.config.ConfigProfile;
+import net.runelite.client.plugins.microbot.agentserver.AgentServerPlugin;
+import net.runelite.client.plugins.microbot.agentserver.handler.ClientHandler;
+import net.runelite.client.plugins.microbot.queue.ClientQueuePorts;
+import net.runelite.client.plugins.microbot.queue.QueueService;
 import ch.qos.logback.classic.LoggerContext;
 import com.google.inject.Provides;
 import lombok.extern.slf4j.Slf4j;
@@ -27,6 +33,7 @@ import net.runelite.client.plugins.microbot.accountselector.TerminalLogoutHold;
 import net.runelite.client.plugins.microbot.alerts.ClientAlertReporter;
 import net.runelite.client.plugins.microbot.externalplugins.PluginResources;
 import net.runelite.client.plugins.microbot.bans.BanTelemetry;
+import net.runelite.client.plugins.microbot.clientmode.ClientModeManager;
 import net.runelite.client.plugins.microbot.alerts.DashboardSync;
 import net.runelite.client.plugins.microbot.alerts.DeviceLinkFlow;
 import net.runelite.client.plugins.microbot.diagnostics.BugReportTracker;
@@ -193,6 +200,9 @@ public class MicrobotPlugin extends Plugin
 
 	@Inject
 	private MicrobotTour tour;
+
+	@Inject
+	private ClientModeManager clientModeManager;
 	
 	// Widget change tracking for overlay cache invalidation
 	private volatile boolean widgetLayoutChanged = false;
@@ -209,6 +219,8 @@ public class MicrobotPlugin extends Plugin
 		log.info("JVM: {} {}", System.getProperty("java.vendor"), System.getProperty("java.runtime.version"));
 
 		microbotVersionChecker.checkForUpdate();
+		ClientLogTail.install();
+		startPluginQueue();
 
 		gameChatAppender = new GameChatAppender();
 		gameChatAppender.setName("GAME_CHAT");
@@ -231,6 +243,7 @@ public class MicrobotPlugin extends Plugin
 		dashboardSync.start();
 		eventBus.register(deviceLinkFlow);
 		eventBus.register(terminalLogoutHold);
+		eventBus.register(clientModeManager);
 
 		// Initialize the cached configuration in GameChatAppender
 		GameChatAppender.updateConfiguration(
@@ -295,8 +308,25 @@ public class MicrobotPlugin extends Plugin
 
 	}
 
+	/** The plugin queue's runner for this client's profile (driven over /client/queue). */
+	private void startPluginQueue()
+	{
+		try
+		{
+			ClientHandler handler = new ClientHandler(AgentServerPlugin.createGson(), Microbot.getClient(), configManager, clientModeManager);
+			ConfigProfile profile = configManager.getProfile();
+			QueueService.start(new ClientQueuePorts(Microbot.getClient(), handler::startScript),
+				profile == null ? "default" : profile.getName(), System::getenv);
+		}
+		catch (RuntimeException e)
+		{
+			log.warn("Plugin queue unavailable", e);
+		}
+	}
+
 	protected void shutDown()
 	{
+		QueueService.stop();
 		if (inputSelector != null) inputSelector.shutDown();
 		CanvasInputListener.detach();
 		overlayManager.remove(microbotOverlay);
@@ -318,6 +348,7 @@ public class MicrobotPlugin extends Plugin
 		dashboardSync.stop();
 		eventBus.unregister(deviceLinkFlow);
 		eventBus.unregister(terminalLogoutHold);
+		eventBus.unregister(clientModeManager);
 		deviceLinkFlow.stop();
 		microbotVersionChecker.shutdown();
 		if (inputSyncTimer != null)
@@ -708,6 +739,9 @@ public class MicrobotPlugin extends Plugin
 					break;
 				case MicrobotConfig.keyDisableInputYielding:
 					InputArbiter.setDisabled(microbotConfig.disableInputYielding());
+					break;
+				case MicrobotConfig.keyClientMode:
+					clientModeManager.setMode(microbotConfig.clientMode());
 					break;
 				case MicrobotConfig.keyInputMotionThresholdPx:
 					InputArbiter.setMotionThresholdPx(microbotConfig.inputMotionThresholdPx());

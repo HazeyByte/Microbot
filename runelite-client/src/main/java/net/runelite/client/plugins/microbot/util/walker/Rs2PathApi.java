@@ -294,6 +294,80 @@ public final class Rs2PathApi
 	}
 
 	/**
+	 * Whether the active route was planned with the transport-relevant items held now. False once a
+	 * transport item is withdrawn or used up, even if nothing has refreshed the config since; a spent
+	 * rune (while some remain) or a moved or equipped item keeps it true (see {@code PathfinderConfig.ItemStamp}).
+	 *
+	 * <p>Not the refresh key: it hashes item counts and the in-combat flag, and banked walking refreshes
+	 * it on every pass, so each rune cast or fight replanned the route.</p>
+	 *
+	 * <p>shortcut: settings and quest/varbit unlocks are not part of the stamp, so a route planned before
+	 * a toggle or quest step changes is still reused, as upstream does; compare a settings-only key if
+	 * that ever matters.</p>
+	 */
+	static boolean isActiveRoutePlannedWithCurrentTransports(long routeGeneration)
+	{
+		PathfinderConfig config = getPathfinderConfig();
+		Pathfinder source = activeRouteOfGeneration(routeGeneration);
+		if (config == null || source == null)
+		{
+			return false;
+		}
+		PathfinderConfig.ItemStamp stamp = source.getPlannedItemStamp();
+		// Outside the lock: an empty inventory cache makes this wait on the client thread. Read with the
+		// route's own bank setting: plan() switches the config's while it plans another route.
+		boolean sameItems = stamp.getFingerprint() == config.currentItemFingerprint(stamp.isWithBankItems());
+		// The route may have been replaced during that wait.
+		return sameItems && activeRouteOfGeneration(routeGeneration) == source;
+	}
+
+	/**
+	 * Whether a transport-relevant item is held now that the active route was not planned with (a
+	 * withdrawal that landed after a blocking walk planned). Items used up on the way do not count.
+	 */
+	static boolean hasActiveRouteGainedTransportItems(long routeGeneration)
+	{
+		PathfinderConfig config = getPathfinderConfig();
+		Pathfinder source = activeRouteOfGeneration(routeGeneration);
+		if (config == null || source == null)
+		{
+			return false;
+		}
+		PathfinderConfig.ItemStamp stamp = source.getPlannedItemStamp();
+		for (int id : config.currentHeldItemIds(stamp.isWithBankItems()))
+		{
+			if (!stamp.contains(id))
+			{
+				// The route may have been replaced during the read.
+				return activeRouteOfGeneration(routeGeneration) == source;
+			}
+		}
+		return false;
+	}
+
+	/** The active route if it is still the one the caller read; a newer one must not vouch for it. */
+	private static Pathfinder activeRouteOfGeneration(long routeGeneration)
+	{
+		synchronized (getPathfinderMutex())
+		{
+			return activeRouteGeneration.get() == routeGeneration ? getPathfinder() : null;
+		}
+	}
+
+	/**
+	 * An upstream route takes its stamp when it is materialized, after the local plan. It may only
+	 * replace a local route planned with the same items held, counted the same way (a concurrent plan()
+	 * can refresh with bank items on, and the same rune ids then come from the bank).
+	 */
+	static boolean plannedUnderSameTransports(Pathfinder local, Pathfinder upstream)
+	{
+		PathfinderConfig.ItemStamp localStamp = local.getPlannedItemStamp();
+		PathfinderConfig.ItemStamp upstreamStamp = upstream.getPlannedItemStamp();
+		return localStamp.getFingerprint() == upstreamStamp.getFingerprint()
+			&& localStamp.isWithBankItems() == upstreamStamp.isWithBankItems();
+	}
+
+	/**
 	 * Capture a coherent immutable view of the currently published route.
 	 *
 	 * <p>The lifecycle mutex prevents a route replacement halfway through the copy. The pathfinder may
@@ -493,7 +567,7 @@ public final class Rs2PathApi
 							evaluation = evaluation.materializationFailed(failure);
 						}
 					}
-					if (materialized != null)
+					if (materialized != null && plannedUnderSameTransports(selected, materialized))
 					{
 						replaceActivePathfinderLocked(selected, materialized);
 					}
@@ -629,7 +703,7 @@ public final class Rs2PathApi
 				recordPlannerComparison(evaluation);
 				return;
 			}
-			if (materialized != null)
+			if (materialized != null && plannedUnderSameTransports(active, materialized))
 			{
 				replaceActivePathfinderLocked(active, materialized);
 			}

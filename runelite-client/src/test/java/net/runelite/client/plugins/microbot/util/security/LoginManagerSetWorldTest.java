@@ -13,6 +13,7 @@ import net.runelite.client.callback.ClientThread;
 import net.runelite.client.game.WorldService;
 import net.runelite.client.plugins.microbot.Microbot;
 import net.runelite.client.plugins.microbot.util.keyboard.Rs2Keyboard;
+import net.runelite.client.plugins.microbot.util.mouse.Mouse;
 import net.runelite.client.rs.auth.JagexAuthService;
 import net.runelite.http.api.worlds.WorldResult;
 import net.runelite.http.api.worlds.WorldType;
@@ -36,6 +37,7 @@ public class LoginManagerSetWorldTest {
     private World rsWorld;
 
     @Before public void setUp() throws Exception {
+        LoginManager.resetForTest(); // the attempt flag now outlives a submit
         LoginLockout.getInstance().recordSuccessfulLogin();
         LoginManager.resetForTest();
 
@@ -97,6 +99,59 @@ public class LoginManagerSetWorldTest {
         verify(rsWorld).setAddress("oldschool8.runescape.com");
         assertTrue(createdOnClientThread.get());
         assertTrue(changedOnClientThread.get());
+    }
+
+    @Test public void closesTheWorldListBeforeChangingWorld() {
+        Mouse mouse = mock(Mouse.class);
+        microbot.when(Microbot::getMouse).thenReturn(mouse);
+
+        assertTrue(LoginManager.setWorld(308));
+
+        // inside Confirm, on the 765-wide list centred in the 804-wide canvas
+        var order = inOrder(mouse, client);
+        order.verify(mouse).click(intThat(x -> x >= 737 && x <= 775), intThat(y -> y >= 7 && y <= 16));
+        order.verify(client).changeWorld(rsWorld);
+    }
+
+    @Test public void loginOnTheCurrentWorldStillClosesTheWorldList() {
+        Mouse mouse = mock(Mouse.class);
+        microbot.when(Microbot::getMouse).thenReturn(mouse);
+
+        try (var keyboard = mockStatic(Rs2Keyboard.class)) {
+            LoginManager.login("user", "", 301);
+
+            var order = inOrder(mouse, Rs2Keyboard.class);
+            order.verify(mouse).click(intThat(x -> x >= 737 && x <= 775), intThat(y -> y >= 7 && y <= 16));
+            order.verify(keyboard, () -> Rs2Keyboard.keyPress(java.awt.event.KeyEvent.VK_ENTER), atLeastOnce());
+        }
+        verify(client, never()).changeWorld(any());
+    }
+
+    @Test public void loginSwitchesBackWhenTheWorldChangedWhileTheListWasClosing() {
+        Mouse mouse = mock(Mouse.class);
+        microbot.when(Microbot::getMouse).thenReturn(mouse);
+        currentWorld.set(308);
+        when(mouse.click(anyInt(), anyInt())).thenAnswer(inv -> {
+            currentWorld.set(301);
+            return mouse;
+        });
+
+        try (var keyboard = mockStatic(Rs2Keyboard.class)) {
+            LoginManager.login("user", "", 308);
+        }
+
+        verify(client).changeWorld(rsWorld);
+        assertEquals(308, currentWorld.get());
+    }
+
+    @Test public void doesNotClickOutsideTheLoginScreen() {
+        Mouse mouse = mock(Mouse.class);
+        microbot.when(Microbot::getMouse).thenReturn(mouse);
+        when(client.getGameState()).thenReturn(GameState.CONNECTION_LOST);
+
+        assertFalse(LoginManager.setWorld(308));
+
+        verifyNoInteractions(mouse);
     }
 
     @Test public void doesNotChangeWorldWhenTheClientThreadNeverRunsIt() {

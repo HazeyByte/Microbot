@@ -124,6 +124,7 @@ public class LoginManagerLaunchModeTest {
     private Client client;
 
     @Before public void setUp() throws Exception {
+        LoginManager.resetForTest(); // the attempt flag now outlives a submit
         LoginLockout.getInstance().recordSuccessfulLogin();
         LoginManager.resetForTest();
 

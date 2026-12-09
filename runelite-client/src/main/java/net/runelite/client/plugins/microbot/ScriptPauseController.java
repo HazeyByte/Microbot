@@ -40,6 +40,30 @@ public final class ScriptPauseController
 		return paused;
 	}
 
+	/** Shows the paused text. Under the lock, so {@link #setStatusUnlessPaused} cannot overwrite it. */
+	static void showPausedStatus()
+	{
+		synchronized (LOCK)
+		{
+			if (paused)
+			{
+				Microbot.status = PAUSED_STATUS;
+			}
+		}
+	}
+
+	/** Sets {@link Microbot#status}, unless scripts are paused: the paused text stays until the resume clears it. */
+	public static void setStatusUnlessPaused(String status)
+	{
+		synchronized (LOCK)
+		{
+			if (!paused)
+			{
+				Microbot.status = status;
+			}
+		}
+	}
+
 	/** Invalidates inputs queued before either edge of a pause. */
 	public static long getGeneration()
 	{

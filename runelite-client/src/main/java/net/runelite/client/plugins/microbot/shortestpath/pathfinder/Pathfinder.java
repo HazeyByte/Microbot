@@ -51,6 +51,8 @@ public class Pathfinder implements Runnable {
     private final int[] targetsPacked;
 
     private final PathfinderConfig config;
+    /** The config's item stamp when this route was created; see {@link PathfinderConfig#getLastItemStamp}. */
+    private final PathfinderConfig.ItemStamp plannedItemStamp;
     private CollisionMap map;
     private final boolean targetInWilderness;
 
@@ -97,6 +99,8 @@ public class Pathfinder implements Runnable {
     public Pathfinder(PathfinderConfig config, int start, Set<Integer> targets) {
         stats = new PathfinderStats();
         this.config = config;
+        PathfinderConfig.ItemStamp stamp = config.getLastItemStamp();
+        this.plannedItemStamp = stamp == null ? PathfinderConfig.ItemStamp.EMPTY : stamp;
         this.start = start;
         this.targets = targets;
         this.targetsPacked = new int[targets.size()];
@@ -184,6 +188,10 @@ public class Pathfinder implements Runnable {
             return 0;
         }
         return (int) Math.min(Integer.MAX_VALUE, metric);
+    }
+
+    public PathfinderConfig.ItemStamp getPlannedItemStamp() {
+        return plannedItemStamp;
     }
 
     public WorldPoint getStart() {
